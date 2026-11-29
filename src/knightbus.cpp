@@ -14,9 +14,6 @@
 
 // lib includes
 #include <boost/asio/ip/address.hpp>
-#include <openssl/rand.h>
-#include <openssl/sha.h>
-#include <openssl/x509.h>
 
 // local includes
 #include "config.h"
@@ -24,252 +21,73 @@
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
-
-#ifdef _WIN32
-  // lib includes
-  #include <windows.h>
-#else
-  // standard includes
-  #include <dlfcn.h>
-#endif
+#include "third-party/knightbus/knightbus.hpp"
 
 namespace knightbus {
   namespace {
-    constexpr uint64_t timeout_ms = 2000;  ///< SDK operation deadline.
-    constexpr auto request_spacing = std::chrono::milliseconds(40);  ///< Below the IPC limit of 32 requests/second.
-    constexpr auto renewal_interval = std::chrono::seconds(3);  ///< Leaves room for bounded SDK calls before expiry.
-    constexpr std::size_t setup_fields = 5;  ///< Version, nonce, exporter and two transport ports.
-    constexpr uint64_t lease_ms = 15000;  ///< Crash cleanup deadline.
-    constexpr auto poll_interval = std::chrono::seconds(2);  ///< Below the SDK rate limit.
-    constexpr std::size_t max_devices = 8;  ///< Native importer capacity.
-    constexpr std::size_t fingerprint_bytes = 32;  ///< SHA-256 width.
-    constexpr std::size_t max_certificate_bytes = 16 * 1024;  ///< SDK certificate bound.
+    constexpr uint64_t timeout_ms = 2000;  ///< Per-operation SDK deadline, including pacing.
+    constexpr auto poll_interval = std::chrono::seconds(2);  ///< Application-driven activity heartbeat.
+    constexpr std::size_t setup_fields = 5;  ///< Version, nonce, exporter and two ports.
+    constexpr std::size_t identity_hex_bytes = 64;  ///< SHA-256 fingerprint/nonce text width.
+    constexpr std::size_t max_certificate_bytes = 16 * 1024;  ///< Bounded public identity envelope.
 
     /**
-     * @brief Build a shared SDK command.
-     * @param args Command and arguments.
-     * @return SDK request.
-     */
-    json command(std::initializer_list<std::string> args) {
-      return {{"kind", "control"}, {"value", args}};
-    }
-
-    /**
-     * @brief Build a shared host administration request.
-     * @param value Host request.
-     * @return SDK request.
-     */
-    json host(json value) {
-      return {{"kind", "host"}, {"value", std::move(value)}};
-    }
-
-    /**
-     * @brief Decode canonical lowercase hexadecimal.
+     * @brief Validate canonical hex in the application exchange envelope.
      * @param value Encoded bytes.
-     * @return Decoded bytes.
+     * @return Whether the text is nonempty, even-width lowercase hex.
      */
-    std::string unhex(const std::string &value) {
-      constexpr std::string_view digits = "0123456789abcdef";
-      if (value.empty() || value.size() % 2) {
-        throw std::invalid_argument("Invalid USB identity");
-      }
-      std::string out;
-      for (std::size_t i = 0; i < value.size(); i += 2) {
-        auto high = digits.find(value[i]);
-        auto low = digits.find(value[i + 1]);
-        if (high == digits.npos || low == digits.npos) {
-          throw std::invalid_argument("Invalid USB identity");
-        }
-        out.push_back(static_cast<char>((high << 4) | low));
-      }
-      return out;
+    bool canonical_hex(const std::string &value) {
+      return !value.empty() && value.size() % 2 == 0 &&
+             value.find_first_not_of("0123456789abcdef") == std::string::npos;
     }
 
     /**
-     * @brief Check a public DER certificate against its SHA-256 identity.
-     * @param identity Public certificate and fingerprint.
-     * @return Whether the identity matches.
-     */
-    bool valid_identity(const json &identity) {
-      const auto certificate = identity.at("certificate").get<std::string>();
-      if (certificate.size() > max_certificate_bytes * 2) {
-        return false;
-      }
-      const auto bytes = unhex(certificate);
-      const auto fingerprint = unhex(identity.at("fingerprint").get<std::string>());
-      unsigned char digest[SHA256_DIGEST_LENGTH];
-      SHA256(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size(), digest);
-      const auto *start = reinterpret_cast<const unsigned char *>(bytes.data());
-      const auto *cursor = start;
-      std::unique_ptr<X509, decltype(&X509_free)> cert(d2i_X509(nullptr, &cursor, bytes.size()), X509_free);
-      return cert && cursor == start + bytes.size() && fingerprint.size() == sizeof(digest) &&
-             CRYPTO_memcmp(digest, fingerprint.data(), sizeof(digest)) == 0;
-    }
-
-    /**
-     * @brief A failed SDK operation, preserving the stable error code.
-     */
-    class sdk_error: public std::runtime_error {
-    public:
-      /**
-       * @brief Stable SDK availability errors.
-       */
-      enum code_t : uint16_t {
-        unavailable = 4,  ///< Service or exporter unavailable.
-        denied = 5,  ///< Exporter has not granted access.
-        not_found = 6,  ///< Device or exporter absent.
-      };
-
-      uint16_t code;  ///< KnightBus error number.
-
-      /**
-       * @brief Describe an SDK error without exposing credentials.
-       * @param code SDK error number.
-       */
-      explicit sdk_error(uint16_t code):
-          std::runtime_error("KnightBus error " + std::to_string(code)),
-          code(code) {}
-    };
-
-    // SDK declarations adapted from KnightBus; see docs/legal.md for the MIT notice.
-    struct KbHandle;  ///< Opaque SDK control handle.
-    struct KbBuffer;  ///< Opaque SDK response buffer.
-    constexpr uint32_t abi_version = 1;  ///< KnightBus C ABI version.
-    constexpr uint32_t json_version = 1;  ///< KnightBus JSON facade version.
-    constexpr std::size_t max_json_bytes = 256 * 1024;  ///< SDK JSON response limit.
-
-    /**
-     * @brief Load SDK symbols without searching the working directory.
-     * @param path Absolute library path.
-     * @return Symbol resolver; the library remains resident for Rust TLS destructors.
-     */
-    auto load_library(const std::filesystem::path &path) {
-#ifdef _WIN32
-      auto library = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-      return [library](const char *name) {
-        return library ? GetProcAddress(library, name) : nullptr;
-      };
-#else
-      auto library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-      return [library](const char *name) {
-        return library ? dlsym(library, name) : nullptr;
-      };
-#endif
-    }
-
-    /**
-     * @brief Lazily load the bundled SDK.
+     * @brief Adapt application JSON to the shared KnightBus activity SDK.
      */
     class sdk_t: public control_t {
-      std::chrono::steady_clock::time_point next_call;  ///< Earliest next IPC request.
-      KbHandle *handle = nullptr;  ///< Owned management handle.
-      uint16_t (*call_json)(KbHandle *, uint32_t, const uint8_t *, std::size_t, uint64_t, KbBuffer **) = nullptr;  ///< JSON facade.
-      uint16_t (*close)(KbHandle *) = nullptr;  ///< Handle destructor.
-      const uint8_t *(*data)(const KbBuffer *) = nullptr;  ///< Borrowed response bytes.
-      std::size_t (*size)(const KbBuffer *) = nullptr;  ///< Response length.
-      void (*free)(KbBuffer *) = nullptr;  ///< Response destructor.
+      sdk::client client;  ///< Shared loader, connection and response ownership.
 
     public:
       /**
-       * @brief Load and negotiate the SDK before connecting to the local service.
+       * @brief Open Sunshine's isolated installed service through the bundled SDK.
        */
       sdk_t() {
-        const auto path = platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll";
-        auto symbol = load_library(path);
-        // Keep the library resident for Rust thread-local destructors.
-        auto abi = reinterpret_cast<uint32_t (*)()>(symbol("kb_abi_version"));
-        auto version = reinterpret_cast<uint32_t (*)()>(symbol("kb_json_version"));
-        auto open = reinterpret_cast<uint16_t (*)(uint32_t, const uint8_t *, std::size_t, KbHandle **)>(symbol("kb_service_open"));
-        call_json = reinterpret_cast<decltype(call_json)>(symbol("kb_call_json"));
-        close = reinterpret_cast<decltype(close)>(symbol("kb_close"));
-        data = reinterpret_cast<decltype(data)>(symbol("kb_buffer_data"));
-        size = reinterpret_cast<decltype(size)>(symbol("kb_buffer_len"));
-        free = reinterpret_cast<decltype(free)>(symbol("kb_buffer_free"));
-        if (!abi || !version || !open || !call_json || !close || !data || !size || !free || abi() != abi_version || version() != json_version) {
-          throw std::runtime_error("KnightBus SDK missing or incompatible");
-        }
-        constexpr std::string_view endpoint = R"(\\.\pipe\knightbus-sunshine)";
-        if (auto error = open(abi_version, reinterpret_cast<const uint8_t *>(endpoint.data()), endpoint.size(), &handle)) {
-          throw sdk_error(error);
-        }
-      }
-
-      ~sdk_t() override {
-        if (handle) {
-          close(handle);
-        }
+        client.open(platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll", R"(\\.\pipe\knightbus-sunshine)");
       }
 
       /**
-       * @brief Execute one bounded request on this worker's handle.
-       * @param request Management request.
-       * @return Decoded SDK reply.
+       * @brief Run a cancellable activity operation off streaming and HTTP threads.
+       * @param request Activity request.
+       * @param cancelled Stream cancellation predicate.
+       * @return Decoded activity snapshot.
        */
-      json call(const json &request) override {
-        std::this_thread::sleep_until(next_call);
-        next_call = std::chrono::steady_clock::now() + request_spacing;
-        const auto bytes = request.dump();
-        KbBuffer *buffer = nullptr;
-        if (auto error = call_json(handle, json_version, reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), timeout_ms, &buffer)) {
-          throw sdk_error(error);
-        }
-        std::unique_ptr<KbBuffer, decltype(free)> guard(buffer, free);
-        if (!buffer || size(buffer) > max_json_bytes || !data(buffer)) {
-          throw std::runtime_error("Invalid KnightBus response");
-        }
-        return json::parse(data(buffer), data(buffer) + size(buffer));
+      json call(const json &request, const std::function<bool()> &cancelled) override {
+        return json::parse(client.activity(request.dump(), timeout_ms, cancelled));
       }
     };
   }  // namespace
 
   bool valid_request(const json &request) {
     try {
+      const auto nonce = request.at("nonce").get<std::string>();
+      const auto &identity = request.at("exporter");
+      const auto certificate = identity.at("certificate").get<std::string>();
+      const auto fingerprint = identity.at("fingerprint").get<std::string>();
+      // Cryptographic identity validation belongs to the SDK and occurs before
+      // enrollment. This check bounds the unauthenticated application envelope.
       return request.is_object() && request.size() == setup_fields && request.at("version") == protocol_version &&
-             unhex(request.at("nonce").get<std::string>()).size() == fingerprint_bytes &&
+             nonce.size() == identity_hex_bytes && canonical_hex(nonce) &&
              request.at("usb_port") == usb_port && request.at("control_port") == control_port &&
-             valid_identity(request.at("exporter"));
+             certificate.size() <= max_certificate_bytes * 2 && canonical_hex(certificate) &&
+             fingerprint.size() == identity_hex_bytes && canonical_hex(fingerprint);
     } catch (const std::exception &) {
       return false;
     }
   }
 
-  json control_t::status() {
-    return call(host({{"operation", "status"}})).at("host").at("value");
-  }
-
-  void control_t::pair(const json &identity) {
-    call(host({{"operation", "pair"}, {"certificate", identity.at("certificate")}, {"fingerprint", identity.at("fingerprint")}}));
-  }
-
-  void control_t::lease(const json &identity, const std::string &address, const std::string &token) {
-    const auto target = net::addr_to_url_escaped_string(boost::asio::ip::make_address(address)) + ":";
-    call(host({{"operation", "lease_import"}, {"fingerprint", identity.at("fingerprint")}, {"usb", target + std::to_string(usb_port)}, {"control", target + std::to_string(control_port)}, {"token", token}, {"ttl_ms", lease_ms}}));
-  }
-
-  void control_t::renew(const std::string &token) {
-    call(host({{"operation", "renew_import"}, {"token", token}, {"ttl_ms", lease_ms}}));
-  }
-
-  void control_t::release(const std::string &token) {
-    call(host({{"operation", "release_import"}, {"token", token}}));
-  }
-
-  json control_t::devices() {
-    return call(command({"list"})).at("devices");
-  }
-
-  json control_t::attach(const json &key) {
-    return call(command({"attach", key.at("id"), key.at("generation")})).at("session");
-  }
-
-  json control_t::session(const json &id) {
-    return call(command({"status", id.at("epoch"), id.at("serial")})).at("session");
-  }
-
-  importer_t::importer_t(control_t &control, std::string token, clock_t now):
-      now(std::move(now)),
+  importer_t::importer_t(control_t &control, std::function<bool()> cancelled):
       control(control),
-      token(std::move(token)) {}
+      cancelled(std::move(cancelled)) {}
 
   json importer_t::begin(const json &request, const std::string &address) {
     if (owned || !valid_request(request)) {
@@ -279,77 +97,21 @@ namespace knightbus {
     if (ip.is_unspecified() || ip.is_multicast()) {
       throw std::invalid_argument("Invalid exporter address");
     }
-    const auto status = control.status();
-    if (!status.at("importer").get<bool>() || status.at("role") != "idle" || !valid_identity(status)) {
-      throw std::runtime_error("KnightBus importer unavailable or already in use");
-    }
-    const auto &exporter = request.at("exporter");
-    control.pair(exporter);
+    const auto target = net::addr_to_url_escaped_string(ip) + ":";
     owned = true;
-    renewed = now();
-    control.lease(exporter, address, token);
-    return {{"version", protocol_version}, {"nonce", request.at("nonce")}, {"importer", {{"certificate", status.at("certificate")}, {"fingerprint", status.at("fingerprint")}}}};
-  }
-
-  void importer_t::renew() {
-    const auto started = now();
-    const auto elapsed = started - renewed;
-    if (elapsed + std::chrono::milliseconds(timeout_ms) + request_spacing >= std::chrono::milliseconds(lease_ms)) {
-      throw std::runtime_error("KnightBus importer lease expired");
-    }
-    if (elapsed >= renewal_interval) {
-      control.renew(token);
-      renewed = started;
-    }
+    const auto result = control.call({{"operation", "begin_import"}, {"peer", request.at("exporter")}, {"usb", target + std::to_string(usb_port)}, {"control", target + std::to_string(control_port)}}, cancelled);
+    return {{"version", protocol_version}, {"nonce", request.at("nonce")}, {"importer", result.at("identity")}};
   }
 
   void importer_t::poll() {
-    if (!owned) {
-      return;
-    }
-    renew();
-    for (auto &previous : sessions) {
-      const auto &id = previous.at("id");
-      renew();
-      const auto session = control.session(id);
-      if (session.at("state") != previous.at("state")) {
-        BOOST_LOG(info) << "KnightBus USB state: " << session.at("state").get<std::string>();
-        previous = session;
-      }
-      if (session.at("error") != nullptr || session.at("state") == "quarantined") {
-        throw std::runtime_error("KnightBus USB attachment failed: " + session.at("state").get<std::string>());
-      }
-    }
-    json inventory;
-    renew();
-    try {
-      inventory = control.devices();
-    } catch (const sdk_error &error) {
-      // The client grants access after receiving our identity.
-      if (!sessions.empty() || (error.code != sdk_error::unavailable && error.code != sdk_error::denied && error.code != sdk_error::not_found)) {
-        throw;
-      }
-      BOOST_LOG(debug) << "KnightBus: waiting for exporter (" << error.code << ')';
-      return;
-    }
-    for (const auto &device : inventory) {
-      const auto &key = device.at("key");
-      if (attempted.size() >= max_devices || device.at("busy").get<bool>() || std::any_of(attempted.begin(), attempted.end(), [&](const auto &previous) {
-            return previous.at("id") == key.at("id");
-          })) {
-        continue;
-      }
-      attempted.push_back(key);
-      renew();
-      const auto session = control.attach(key);
-      sessions.push_back(session);
-      BOOST_LOG(info) << "KnightBus USB attachment requested";
+    if (owned) {
+      control.call({{"operation", "poll"}}, cancelled);
     }
   }
 
   void importer_t::stop() {
     if (owned) {
-      control.release(token);
+      control.call({{"operation", "stop"}}, {});
       owned = false;
       BOOST_LOG(info) << "KnightBus USB release requested";
     }
@@ -435,13 +197,9 @@ namespace knightbus {
           if (!sdk) {
             throw std::runtime_error("KnightBus SDK unavailable");
           }
-          uint64_t token = 0;
-          while (!token) {
-            if (RAND_bytes(reinterpret_cast<unsigned char *>(&token), sizeof(token)) != 1) {
-              throw std::runtime_error("USB ownership token unavailable");
-            }
-          }
-          importer_t importer(*sdk, std::to_string(token));
+          importer_t importer(*sdk, [&] {
+            return !request->stream->alive.load();
+          });
           try {
             auto response = importer.begin(request->request, request->stream->address);
             if (!request->stream->alive) {

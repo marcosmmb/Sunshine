@@ -36,53 +36,10 @@ namespace knightbus {
     /**
      * @brief Execute a bounded SDK request.
      * @param request Management request.
+     * @param cancelled Stream cancellation predicate, sampled between SDK operations.
      * @return Decoded reply.
      */
-    virtual json call(const json &request) = 0;
-    /**
-     * @brief Query the local service identity and role.
-     * @return Service status.
-     */
-    json status();
-    /**
-     * @brief Enroll a peer's public identity.
-     * @param identity Certificate and fingerprint.
-     */
-    void pair(const json &identity);
-    /**
-     * @brief Lease an idle importer.
-     * @param identity Exporter identity.
-     * @param address Exporter address.
-     * @param token Owner token.
-     */
-    void lease(const json &identity, const std::string &address, const std::string &token);
-    /**
-     * @brief Renew importer ownership.
-     * @param token Owner token.
-     */
-    void renew(const std::string &token);
-    /**
-     * @brief Release importer ownership.
-     * @param token Owner token.
-     */
-    void release(const std::string &token);
-    /**
-     * @brief List exporter-approved devices.
-     * @return Authorized device inventory.
-     */
-    json devices();
-    /**
-     * @brief Attach one approved device.
-     * @param key Device identity and generation.
-     * @return Attachment state.
-     */
-    json attach(const json &key);
-    /**
-     * @brief Read an attachment's state.
-     * @param id Session epoch and serial.
-     * @return Attachment state.
-     */
-    json session(const json &id);
+    virtual json call(const json &request, const std::function<bool()> &cancelled = {}) = 0;
   };
 
   /**
@@ -90,14 +47,12 @@ namespace knightbus {
    */
   class importer_t {
   public:
-    using clock_t = std::function<std::chrono::steady_clock::time_point()>;  ///< Monotonic lease clock.
     /**
-     * @brief Bind a control connection and a fresh ownership token.
+     * @brief Bind an activity connection and its application cancellation signal.
      * @param control Serialized SDK connection.
-     * @param token Random ownership token.
-     * @param now Monotonic clock.
+     * @param cancelled Stream cancellation predicate.
      */
-    importer_t(control_t &control, std::string token, clock_t now = std::chrono::steady_clock::now);
+    explicit importer_t(control_t &control, std::function<bool()> cancelled = {});
     /**
      * @brief Enroll the exporter and reserve an idle importer.
      * @param request Paired identity exchange.
@@ -115,17 +70,9 @@ namespace knightbus {
     void stop();
 
   private:
-    /**
-     * @brief Renew before another bounded SDK call can approach expiry.
-     */
-    void renew();
-    clock_t now;  ///< Monotonic lease clock.
-    std::chrono::steady_clock::time_point renewed;  ///< Conservative renewal start time.
-    control_t &control;  ///< Serialized SDK connection.
-    std::string token;  ///< Application ownership token.
-    bool owned = false;  ///< Includes ambiguous lease creation.
-    json attempted = json::array();  ///< Keys already attempted during this activity.
-    json sessions = json::array();  ///< Attachments owned by this activity.
+    control_t &control;  ///< Serialized SDK activity connection.
+    std::function<bool()> cancelled;  ///< Application liveness signal.
+    bool owned = false;  ///< Includes a failed begin until explicit cleanup.
   };
 
   /**
@@ -174,7 +121,7 @@ namespace knightbus {
   };
 
   /**
-   * @brief Validate the exchange before invoking the SDK.
+   * @brief Validate the bounded exchange envelope before invoking SDK identity validation.
    * @param request Identity exchange.
    * @return Whether all required fields are valid.
    */

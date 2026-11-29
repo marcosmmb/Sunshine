@@ -4,7 +4,7 @@ if(SUNSHINE_KNIGHTBUS_PACKAGE)
     if(NOT WIN32)
         message(FATAL_ERROR "KnightBus importer packaging is currently Windows-only")
     endif()
-    set(knightbus_files knightbus.dll knightbusd.exe knightbus.exe knightbus.h
+    set(knightbus_files knightbus.dll knightbusd.exe knightbus.exe knightbus.h knightbus.hpp
             control-api.md BUILD_VERSION PACKAGE_TYPE LICENSE SHA256SUMS)
     foreach(file IN LISTS knightbus_files)
         if(NOT EXISTS "${SUNSHINE_KNIGHTBUS_PACKAGE}/${file}")
