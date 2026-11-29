@@ -259,3 +259,26 @@ describe('gamepad input configuration', () => {
     expect(wrapper.get('#gamepad').element.value).toBe('auto')
   })
 })
+
+describe('USB importer configuration', () => {
+  it('only exposes USB enablement', async () => {
+    const config = { ...configTabs.find(tab => tab.id === 'input').options }
+    expect(config.usb).toBe('enabled')
+    const wrapper = mount(Inputs, { props: { platform: 'windows', config }, global: { ...globalOptions, stubs: { ...globalOptions.stubs, Checkbox: false } } })
+    expect(wrapper.find('#knightbus_library').exists()).toBe(false)
+    expect(wrapper.find('#knightbus_endpoint').exists()).toBe(false)
+    expect(configTabs.some(tab => 'knightbus_library' in tab.options || 'knightbus_endpoint' in tab.options)).toBe(false)
+    await wrapper.get('#usb').setValue(false)
+    expect(wrapper.find('#knightbus_library').exists()).toBe(false)
+    expect(config.controller).toBe('enabled')
+    wrapper.unmount()
+  })
+
+  it.each(['macos', 'linux'])('does not advertise a native importer on %s', platform => {
+    const config = { ...configTabs.find(tab => tab.id === 'input').options }
+    const wrapper = mount(Inputs, { props: { platform, config }, global: globalOptions })
+    expect(wrapper.find('#usb').exists()).toBe(false)
+    expect(wrapper.find('#knightbus_library').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})

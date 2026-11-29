@@ -29,6 +29,7 @@
 #include "file_handler.h"
 #include "globals.h"
 #include "httpcommon.h"
+#include "knightbus.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
@@ -84,6 +85,34 @@ namespace nvhttp {
 
     std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;  ///< Handler used to return the pairing challenge when client verification fails.
+
+    /**
+     * @brief Obtain the certificate from this request's live TLS connection.
+     * @param request HTTPS request.
+     * @return Peer certificate PEM, or empty when disconnected.
+     */
+    std::string certificate(const std::shared_ptr<Request> &request) {
+      std::lock_guard lock(connections->mutex);
+      for (const auto *connection : connections->set) {
+        SimpleWeb::error_code error;
+        const auto remote = connection->socket->lowest_layer().remote_endpoint(error);
+        if (error || remote != request->remote_endpoint()) {
+          continue;
+        }
+        const auto local = connection->socket->lowest_layer().local_endpoint(error);
+        if (!error && local == request->local_endpoint()) {
+          crypto::x509_t cert {
+#if OPENSSL_VERSION_MAJOR >= 3
+            SSL_get1_peer_certificate(connection->socket->native_handle())
+#else
+            SSL_get_peer_certificate(connection->socket->native_handle())
+#endif
+          };
+          return cert ? crypto::pem(cert) : std::string {};
+        }
+      }
+      return {};
+    }
 
   protected:
     boost::asio::ssl::context context {boost::asio::ssl::context::tls_server};  ///< TLS server context configured with Sunshine's certificate and protocol policy.
@@ -1275,6 +1304,11 @@ namespace nvhttp {
     tree.put("root.GfeVersion", GFE_VERSION);
     tree.put("root.uniqueid", http::unique_id);
     tree.put("root.HttpsPort", net::map_port(PORT_HTTPS));
+    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+      if (knightbus::enabled()) {
+        tree.put("root.KnightBusProtocolVersion", knightbus::protocol_version);
+      }
+    }
     tree.put("root.ExternalPort", net::map_port(PORT_HTTP));
     tree.put("root.MaxLumaPixelsHEVC", video::active_hevc_mode > 1 ? "1869449984" : "0");
 
@@ -1649,6 +1683,49 @@ namespace nvhttp {
    */
   std::pair<bool, std::string> get_client_status(const std::string_view cert_pem);
 
+  /**
+   * @brief Complete a USB identity exchange independently of TLS shutdown.
+   * @param response HTTP response.
+   * @param status HTTP status code.
+   * @param body JSON body.
+   */
+  void usb_response(const resp_https_t &response, int status, const knightbus::json &body) {
+    const auto content = body.dump();
+    response->close_connection_after_response = true;
+    response->write(static_cast<SimpleWeb::StatusCode>(status), content, {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}, {"Content-Length", std::to_string(content.size())}, {"Connection", "close"}});
+  }
+
+  /**
+   * @brief Register USB setup with request-time paired-client authorization.
+   * @param server HTTPS server supplying the exact request identity.
+   * @param setup Importer setup callback.
+   */
+  void configure_usb(https_server_t &server, knightbus::setup_t setup) {
+    server.resource["^/knightbus/session$"]["POST"] = [&server, setup = std::move(setup)](auto resp, auto req) {
+      auto reply = [resp](int status, knightbus::json body) {
+        usb_response(resp, status, body);
+      };
+      const auto certificate = server.certificate(req);
+      {
+        const auto parsed = crypto::x509(certificate);
+        std::lock_guard lock {client_auth_mutex()};
+        if (!parsed || !is_client_enabled(parsed.get())) {
+          reply(403, {{"error", "Paired client required"}});
+          return;
+        }
+      }
+      if (req->content.size() > knightbus::max_request_bytes) {
+        reply(413, {{"error", "USB request too large"}});
+        return;
+      }
+      try {
+        setup(certificate, net::addr_to_normalized_string(req->remote_endpoint().address()), knightbus::json::parse(req->content.string()), reply);
+      } catch (const std::exception &) {
+        reply(400, {{"error", "Invalid USB request"}});
+      }
+    };
+  }
+
   void start() {
     platf::set_thread_name("nvhttp");
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
@@ -1743,14 +1820,23 @@ namespace nvhttp {
     };
     https_server.resource["^/applist$"]["GET"] = applist;
     https_server.resource["^/appasset$"]["GET"] = appasset;
-    https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
+    auto identify = [&https_server](const auto &req) {
+      last_verified_client_cert = https_server.certificate(req);
+      std::lock_guard lock {client_auth_mutex()};
+      last_verified_client_name = get_client_status(last_verified_client_cert).second;
+    };
+    https_server.resource["^/launch$"]["GET"] = [&host_audio, &identify](auto resp, auto req) {
+      identify(req);
       launch(host_audio, resp, req);
     };
-    https_server.resource["^/resume$"]["GET"] = [&host_audio](auto resp, auto req) {
+    https_server.resource["^/resume$"]["GET"] = [&host_audio, &identify](auto resp, auto req) {
+      identify(req);
       resume(host_audio, resp, req);
     };
+    configure_usb(https_server, knightbus::setup);
     https_server.resource["^/cancel$"]["GET"] = cancel;
 
+    https_server.config.max_request_streambuf_size = knightbus::max_request_bytes;
     https_server.config.reuse_address = true;
     https_server.config.address = net::get_bind_address(address_family);
     https_server.config.port = port_https;
@@ -1781,17 +1867,22 @@ namespace nvhttp {
         return;
       }
     };
-    std::jthread ssl {accept_and_run, &https_server};
-    std::jthread tcp {accept_and_run, &http_server};
-
-    // Wait for any event
+    std::jthread ssl;
+    std::jthread tcp;
+    auto cleanup = util::fail_guard([&] {
+      knightbus::shutdown();
+      https_server.stop();
+      http_server.stop();
+      if (ssl.joinable()) {
+        ssl.join();
+      }
+      if (tcp.joinable()) {
+        tcp.join();
+      }
+    });
+    ssl = std::jthread {accept_and_run, &https_server};
+    tcp = std::jthread {accept_and_run, &http_server};
     shutdown_event->view();
-
-    https_server.stop();
-    http_server.stop();
-
-    ssl.join();
-    tcp.join();
   }
 
   void erase_all_clients() {
@@ -1862,7 +1953,9 @@ namespace nvhttp {
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
-      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
+      bool certificate_probe,
+      knightbus::setup_t usb_setup
     ) {
       /**
        * @brief Expose the production HTTPS handler scope to lifetime regression tests.
@@ -1875,6 +1968,17 @@ namespace nvhttp {
 
       auto server = std::make_unique<test_https_server_t>(certificate_file, private_key_file);
       handler_scope = server->handler_runner;
+      if (certificate_probe || usb_setup) {
+        server->verify = [](SSL *) {
+          return 1;
+        };
+        server->resource["^/certificate$"]["GET"] = [instance = server.get()](auto response, auto request) {
+          usb_response(response, 200, {{"certificate", instance->certificate(request)}});
+        };
+      }
+      if (usb_setup) {
+        configure_usb(*server, std::move(usb_setup));
+      }
       return server;
     }
 

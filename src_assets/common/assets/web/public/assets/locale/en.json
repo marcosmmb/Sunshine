@@ -108,6 +108,8 @@
     "working_dir_desc": "The working directory that should be passed to the process. For example, some applications use the working directory to search for configuration files. If not set, Sunshine will default to the parent directory of the command"
   },
   "config": {
+    "usb": "USB passthrough (KnightBus)",
+    "usb_desc": "Import devices approved by your client during a stream. Requires the optional KnightBus service, SDK and USB driver. USB status and errors appear in the Sunshine log.",
     "adapter_name": "Adapter Name",
     "adapter_name_desc_linux_1": "Manually specify a GPU to use for capture.",
     "adapter_name_desc_linux_2": "to find all devices capable of VAAPI",
