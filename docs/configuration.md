@@ -332,8 +332,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Description</td>
         <td colspan="2">
             Allow USB devices authorized by the paired client during streaming (Windows only).
-            Requires the optional KnightBus SDK, service and signed USB driver;
-            see <a href="https://github.com/marcosmmb/knightbus/blob/main/tools/install/INSTALL.md">KnightBus setup</a>.
+            Requires the optional KnightBus SDK, service and signed USB driver.
             USB status appears in Sunshine's log. Normal streaming works without KnightBus.
         </td>
     </tr>

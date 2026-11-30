@@ -386,6 +386,12 @@ namespace nvhttp {
     return matched;
   }
 
+  bool is_client_authorized(const std::string_view certificate) {
+    const auto parsed = crypto::x509(certificate);
+    std::lock_guard lock {client_auth_mutex()};
+    return parsed && is_client_enabled(parsed.get());
+  }
+
   /**
    * @brief Verify a client certificate against the exact enabled paired identity.
    *
@@ -1706,13 +1712,9 @@ namespace nvhttp {
         usb_response(resp, status, body);
       };
       const auto certificate = server.certificate(req);
-      {
-        const auto parsed = crypto::x509(certificate);
-        std::lock_guard lock {client_auth_mutex()};
-        if (!parsed || !is_client_enabled(parsed.get())) {
-          reply(403, {{"error", "Paired client required"}});
-          return;
-        }
+      if (!is_client_authorized(certificate)) {
+        reply(403, {{"error", "Paired client required"}});
+        return;
       }
       if (req->content.size() > knightbus::max_request_bytes) {
         reply(413, {{"error", "USB request too large"}});

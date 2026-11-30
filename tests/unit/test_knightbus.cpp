@@ -11,12 +11,22 @@
 #include <vector>
 
 // local includes
+#include "src/config.h"
 #include "src/crypto.h"
 #include "src/knightbus.h"
+#include "src/nvhttp.h"
 
 using knightbus::json;
 
 namespace {
+  /**
+   * @brief Allow synthetic identities in lifecycle tests.
+   * @return Always true.
+   */
+  bool allow_client(const std::string &) {
+    return true;
+  }
+
   /**
    * @brief Return a valid public identity using Sunshine's certificate helper.
    */
@@ -42,7 +52,7 @@ namespace {
   }
 
   /**
-   * @brief Match Moonlight's paired exchange exactly.
+   * @brief Create a client identity exchange.
    */
   json exchange() {
     return {{"version", 1}, {"nonce", std::string(64, 'a')}, {"exporter", identity()}, {"usb_port", 3337}, {"control_port", 3338}};
@@ -178,7 +188,8 @@ TEST(KnightBus, WorkerRequiresUniqueMatchingStreamAndNeverLoadsSdkForRejections)
   knightbus::manager_t manager([&]() -> std::unique_ptr<knightbus::control_t> {
     ++opened;
     return nullptr;
-  });
+  },
+                               allow_client);
   const auto request = exchange();
   auto check = [&](const std::string &cert, const std::string &address, json body, int expected) {
     int code = 0;
@@ -213,7 +224,8 @@ TEST(KnightBus, WorkerReleasesOnStreamStopAndRejectsCompetingPair) {
   };
   knightbus::manager_t manager([&] {
     return std::make_unique<borrowed_control>(sdk);
-  });
+  },
+                               allow_client);
   manager.stream_started(1, "paired", "127.0.0.1");
   manager.stream_started(2, "other", "127.0.0.2");
   std::promise<int> response;
@@ -250,7 +262,8 @@ TEST(KnightBus, StopDuringSetupCannotPublishIntoReplacementStream) {
   };
   knightbus::manager_t manager([&] {
     return std::make_unique<borrowed_control>(sdk);
-  });
+  },
+                               allow_client);
   manager.stream_started(1, "paired", "127.0.0.1");
   std::promise<int> response;
   manager.setup("paired", "127.0.0.1", exchange(), [&](int code, json) {
@@ -269,7 +282,8 @@ TEST(KnightBus, StopDuringSetupCannotPublishIntoReplacementStream) {
 TEST(KnightBus, MissingSdkFailsOnlyUsbAndShutdownRejectsFurtherSetup) {
   knightbus::manager_t manager([]() -> std::unique_ptr<knightbus::control_t> {
     return nullptr;
-  });
+  },
+                               allow_client);
   manager.stream_started(1, "paired", "127.0.0.1");
   std::promise<int> response;
   manager.setup("paired", "127.0.0.1", exchange(), [&](int code, json) {
@@ -291,7 +305,8 @@ TEST(KnightBus, MatchesMappedIpv4AddressesInEitherDirection) {
     control sdk;
     knightbus::manager_t manager([&] {
       return std::make_unique<borrowed_control>(sdk);
-    });
+    },
+                                 allow_client);
     manager.stream_started(1, "paired", mapped_stream ? "::ffff:192.0.2.1" : "192.0.2.1");
     std::promise<int> response;
     manager.setup("paired", mapped_stream ? "192.0.2.1" : "::ffff:192.0.2.1", exchange(), [&](int code, json) {
@@ -318,7 +333,8 @@ TEST(KnightBus, ShutdownJoinsPendingSetupAndDestroysItsResponseBeforeReturning) 
   };
   knightbus::manager_t manager([&] {
     return std::make_unique<borrowed_control>(sdk);
-  });
+  },
+                               allow_client);
   manager.stream_started(1, "paired", "127.0.0.1");
   auto owner = std::make_shared<int>(0);
   std::weak_ptr<int> lifetime = owner;
@@ -342,3 +358,170 @@ TEST(KnightBus, ShutdownJoinsPendingSetupAndDestroysItsResponseBeforeReturning) 
   EXPECT_TRUE(lifetime.expired());
   EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
 }
+
+namespace {
+  /**
+   * @brief Exercise importer cancellation against real paired-client state.
+   */
+  class UsbRevocationTest: public BaseTest, public testing::WithParamInterface<int> {
+  protected:
+    /**
+     * @brief Isolate persistent state and pair an owner and an unrelated client.
+     */
+    void SetUp() override {
+      BaseTest::SetUp();
+      original_state = config::nvhttp.file_state;
+      config::nvhttp.file_state = (std::filesystem::path(SUNSHINE_TEST_BIN_DIR) / "usb_revocation.json").string();
+      nvhttp::test_support::reset_client_state();
+      certificate = crypto::gen_creds("USB owner", 2048).x509;
+      client = nvhttp::test_support::add_client("owner", certificate, true);
+      other = crypto::gen_creds("Other client", 2048).x509;
+      nvhttp::test_support::add_client("other", other, true);
+    }
+
+    /**
+     * @brief Remove test state and restore the state-file setting.
+     */
+    void TearDown() override {
+      nvhttp::test_support::reset_client_state();
+      std::filesystem::remove(config::nvhttp.file_state);
+      config::nvhttp.file_state = original_state;
+      BaseTest::TearDown();
+    }
+
+    /**
+     * @brief Remove the owner's unique enabled pairing through production operations.
+     */
+    void revoke() {
+      switch (GetParam()) {
+        case 0:
+          EXPECT_TRUE(nvhttp::unpair_client(client));
+          break;
+        case 1:
+          EXPECT_TRUE(nvhttp::set_client_enabled(client, false));
+          break;
+        case 2:
+          nvhttp::erase_all_clients();
+          break;
+        case 3:
+          EXPECT_TRUE(nvhttp::test_support::duplicate_client(client));
+          break;
+      }
+      EXPECT_FALSE(nvhttp::is_client_authorized(certificate));
+      EXPECT_EQ(nvhttp::is_client_authorized(other), GetParam() != 2);
+    }
+
+    std::string original_state;  ///< Restored state-file setting.
+    std::string certificate;  ///< Stream owner's TLS identity.
+    std::string other;  ///< Unrelated paired identity.
+    std::string client;  ///< Owner's pairing record.
+  };
+}  // namespace
+
+TEST_P(UsbRevocationTest, RevokedOwnerCannotBeginQueuedSetup) {
+  int opened = 0;
+  knightbus::manager_t manager([&]() -> std::unique_ptr<knightbus::control_t> {
+    ++opened;
+    return nullptr;
+  },
+                               nvhttp::is_client_authorized);
+  manager.stream_started(1, certificate, "127.0.0.1");
+  revoke();
+  std::promise<int> response;
+  manager.setup(certificate, "127.0.0.1", exchange(), [&](int code, json) {
+    response.set_value(code);
+  });
+  auto ready = response.get_future();
+  ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  EXPECT_EQ(ready.get(), 503);
+  manager.shutdown();
+  EXPECT_EQ(opened, 0);
+}
+
+TEST_P(UsbRevocationTest, RevocationDuringSetupCannotPublishSuccess) {
+  control sdk;
+  knightbus::manager_t manager([&] {
+    return std::make_unique<borrowed_control>(sdk);
+  },
+                               [&](const std::string &owner) {
+                                 const bool authorized = nvhttp::is_client_authorized(owner);
+                                 // Simulate revocation immediately after the SDK's final cancellation check.
+                                 if (sdk.calls.size() == 1 && authorized) {
+                                   revoke();
+                                 }
+                                 return authorized;
+                               });
+  manager.stream_started(1, certificate, "127.0.0.1");
+  std::promise<int> response;
+  manager.setup(certificate, "127.0.0.1", exchange(), [&](int code, json) {
+    response.set_value(code);
+  });
+  auto ready = response.get_future();
+  ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  EXPECT_EQ(ready.get(), 503);
+  manager.shutdown();
+  ASSERT_EQ(sdk.calls.size(), 2);
+  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+}
+
+TEST_P(UsbRevocationTest, RevocationReleasesActiveImportWithoutStoppingStream) {
+  control sdk;
+  std::promise<void> polled;
+  std::promise<void> released;
+  sdk.hook = [&](const std::string &operation) {
+    if (operation == "stop") {
+      released.set_value();
+    }
+  };
+  knightbus::manager_t manager([&] {
+    return std::make_unique<borrowed_control>(sdk);
+  },
+                               [&](const std::string &owner) {
+                                 const bool authorized = nvhttp::is_client_authorized(owner);
+                                 if (sdk.calls.size() == 2 && authorized) {
+                                   polled.set_value();
+                                 }
+                                 return authorized;
+                               });
+  manager.stream_started(1, certificate, "127.0.0.1");
+  std::promise<int> response;
+  manager.setup(certificate, "127.0.0.1", exchange(), [&](int code, json) {
+    response.set_value(code);
+  });
+  auto ready = response.get_future();
+  ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  EXPECT_EQ(ready.get(), 200);
+  ASSERT_EQ(polled.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  revoke();
+  EXPECT_EQ(released.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  manager.shutdown();
+  ASSERT_EQ(sdk.calls.size(), 3);
+  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+}
+
+TEST_P(UsbRevocationTest, RevocationCancelsAnInFlightSdkOperation) {
+  control sdk;
+  std::promise<void> released;
+  sdk.hook = [&](const std::string &operation) {
+    if (operation == "poll") {
+      revoke();
+    } else if (operation == "stop") {
+      released.set_value();
+    }
+  };
+  knightbus::manager_t manager([&] {
+    return std::make_unique<borrowed_control>(sdk);
+  },
+                               nvhttp::is_client_authorized);
+  manager.stream_started(1, certificate, "127.0.0.1");
+  manager.setup(certificate, "127.0.0.1", exchange(), [](int code, json) {
+    EXPECT_EQ(code, 200);
+  });
+  EXPECT_EQ(released.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  manager.shutdown();
+  EXPECT_TRUE(sdk.saw_cancellation);
+  ASSERT_EQ(sdk.calls.size(), 3);
+  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+}
+
+INSTANTIATE_TEST_SUITE_P(PairingChanges, UsbRevocationTest, testing::Values(0, 1, 2, 3));

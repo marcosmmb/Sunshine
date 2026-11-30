@@ -20,6 +20,7 @@
 #include "knightbus.h"
 #include "logging.h"
 #include "network.h"
+#include "nvhttp.h"
 #include "platform/common.h"
 #include "third-party/knightbus/knightbus.hpp"
 
@@ -143,6 +144,7 @@ namespace knightbus {
    */
   struct manager_t::impl {
     factory_t factory;  ///< Creates the worker-owned SDK connection.
+    authorize_t authorize;  ///< Rechecks the owner's current pairing authorization.
     std::mutex mutex;  ///< Protects stream registry and pending request.
     std::condition_variable wake;  ///< Setup, stop and periodic work.
     std::map<uint32_t, std::shared_ptr<stream_t>> streams;  ///< Running streams.
@@ -189,28 +191,33 @@ namespace knightbus {
           request = std::move(pending);
         }
         bool replied = false;
+        auto cancelled = [&] {
+          if (!request->stream->alive || !authorize(request->stream->certificate)) {
+            request->stream->alive = false;
+            return true;
+          }
+          return false;
+        };
         try {
-          if (!request->stream->alive) {
-            throw std::runtime_error("USB stream ended");
+          if (cancelled()) {
+            throw std::runtime_error("USB stream ended or authorization revoked");
           }
           auto sdk = factory();
           if (!sdk) {
             throw std::runtime_error("KnightBus SDK unavailable");
           }
-          importer_t importer(*sdk, [&] {
-            return !request->stream->alive.load();
-          });
+          importer_t importer(*sdk, cancelled);
           try {
             auto response = importer.begin(request->request, request->stream->address);
-            if (!request->stream->alive) {
-              throw std::runtime_error("USB stream ended");
+            if (cancelled()) {
+              throw std::runtime_error("USB stream ended or authorization revoked");
             }
             {
               auto reply = std::move(request->reply);
               replied = true;
               reply(200, std::move(response));
             }
-            while (request->stream->alive) {
+            while (!cancelled()) {
               importer.poll();
               std::unique_lock lock(mutex);
               wake.wait_for(lock, poll_interval, [&] {
@@ -246,14 +253,16 @@ namespace knightbus {
     manager_t &worker() {
       static manager_t value([] {
         return std::make_unique<sdk_t>();
-      });
+      },
+                             nvhttp::is_client_authorized);
       return value;
     }
   }  // namespace
 
-  manager_t::manager_t(factory_t factory):
+  manager_t::manager_t(factory_t factory, authorize_t authorize):
       state(std::make_unique<impl>()) {
     state->factory = std::move(factory);
+    state->authorize = std::move(authorize);
   }
 
   manager_t::~manager_t() = default;

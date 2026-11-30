@@ -361,6 +361,12 @@ namespace nvhttp {
    */
   bool set_client_enabled(std::string_view uuid, bool enabled);
   /**
+   * @brief Check current authorization for an exact paired-client identity.
+   * @param certificate PEM-encoded client certificate.
+   * @return Whether exactly one matching paired-client record is enabled.
+   */
+  bool is_client_authorized(std::string_view certificate);
+  /**
    * @brief Get cert by UUID.
    *
    * @param uuid Client UUID being looked up or removed.

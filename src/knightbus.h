@@ -81,11 +81,13 @@ namespace knightbus {
   class manager_t {
   public:
     using factory_t = std::function<std::unique_ptr<control_t>()>;  ///< Worker-owned connection factory.
+    using authorize_t = std::function<bool(const std::string &)>;  ///< Current paired-client authorization.
     /**
      * @brief Construct a lazy importer worker.
      * @param factory Worker-owned SDK connection factory.
+     * @param authorize Check whether the stream owner's certificate remains authorized.
      */
-    explicit manager_t(factory_t factory);
+    manager_t(factory_t factory, authorize_t authorize);
     /**
      * @brief Stop the worker and release its resources.
      */
