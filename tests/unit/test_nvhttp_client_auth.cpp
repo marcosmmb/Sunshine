@@ -76,6 +76,9 @@ TEST_F(ClientAuthorizationTest, CanonicalIdentityFailsClosedAndTracksEnableState
   EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(crlf_certificate));
   EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(unknown_credentials.x509));
   EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate("not a certificate"));
+  EXPECT_TRUE(nvhttp::is_client_authorized(crlf_certificate));
+  EXPECT_FALSE(nvhttp::is_client_authorized(unknown_credentials.x509));
+  EXPECT_FALSE(nvhttp::is_client_authorized("not a certificate"));
 
   ASSERT_TRUE(nvhttp::set_client_enabled(uuid, false));
   EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(paired_credentials.x509));

@@ -325,6 +325,31 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### usb
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Allow USB devices authorized by the paired client during streaming (Windows only).
+            Requires the optional KnightBus SDK, service and signed USB driver.
+            USB status appears in Sunshine's log. Normal streaming works without KnightBus.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            usb = enabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### gamepad_driver
 
 <table>

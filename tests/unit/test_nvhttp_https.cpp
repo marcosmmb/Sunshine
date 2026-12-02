@@ -7,13 +7,18 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <thread>
 
+// lib includes
+#include <nlohmann/json.hpp>
+
 // local includes
+#include <src/config.h>
 #include <src/crypto.h>
 #include <src/nvhttp.h>
 
@@ -158,3 +163,199 @@ namespace {
     EXPECT_EQ(error_callbacks, 0);
   }
 }  // namespace
+
+TEST(HttpsClientIdentity, RequestsUseTheirOwnCertificateAfterAnotherClientHandshakes) {
+  const auto host = crypto::gen_creds("USB host", 2048);
+  const auto first = crypto::gen_creds("USB first", 2048);
+  const auto second = crypto::gen_creds("USB second", 2048);
+  const auto certificate = std::filesystem::path(SUNSHINE_TEST_BIN_DIR) / "usb_host.pem";
+  const auto key = std::filesystem::path(SUNSHINE_TEST_BIN_DIR) / "usb_host_key.pem";
+  std::ofstream(certificate) << host.x509;
+  std::ofstream(key) << host.pkey;
+  std::shared_ptr<SimpleWeb::ScopeRunner> scope;
+  auto server = nvhttp::test_support::make_https_server(certificate.string(), key.string(), scope, true);
+  server->io_service = std::make_shared<boost::asio::io_context>();
+  server->config.address = "127.0.0.1";
+  server->config.port = 0;
+  unsigned short port = 0;
+  server->start([&](unsigned short assigned) {
+    port = assigned;
+  });
+  server->io_service->poll();
+  server->io_service->restart();
+  std::jthread serving([&] {
+    server->io_service->run();
+  });
+  auto cleanup = util::fail_guard([&] {
+    server->stop();
+    serving.join();
+    std::filesystem::remove(certificate);
+    std::filesystem::remove(key);
+  });
+  boost::asio::io_context io;
+  auto context = [](const crypto::creds_t &credentials) {
+    auto value = std::make_unique<boost::asio::ssl::context>(boost::asio::ssl::context::tls_client);
+    value->set_verify_mode(boost::asio::ssl::verify_none);
+    value->use_certificate_chain(boost::asio::buffer(credentials.x509));
+    value->use_private_key(boost::asio::buffer(credentials.pkey), boost::asio::ssl::context::pem);
+    return value;
+  };
+  auto first_context = context(first);
+  auto second_context = context(second);
+  boost::asio::ssl::stream<tcp::socket> a(io, *first_context), b(io, *second_context);
+  for (auto *socket : {&a, &b}) {
+    socket->lowest_layer().connect({boost::asio::ip::address_v4::loopback(), port});
+    socket->handshake(boost::asio::ssl::stream_base::client);
+  }
+  auto request = [](auto &socket) {
+    const std::string get = "GET /certificate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    boost::asio::write(socket, boost::asio::buffer(get));
+    boost::asio::streambuf response;
+    boost::system::error_code error;
+    boost::asio::read(socket, response, error);
+    socket.shutdown(error);
+    const std::string wire(boost::asio::buffers_begin(response.data()), boost::asio::buffers_end(response.data()));
+    const auto body = wire.substr(wire.find("\r\n\r\n") + 4);
+    EXPECT_NE(wire.find("Content-Length: " + std::to_string(body.size()) + "\r\n"), std::string::npos);
+    return nlohmann::json::parse(body).at("certificate").get<std::string>();
+  };
+  const auto a_response = request(a);
+  const auto b_response = request(b);
+  EXPECT_NE(a_response.find(first.x509), std::string::npos);
+  EXPECT_EQ(a_response.find(second.x509), std::string::npos);
+  EXPECT_NE(b_response.find(second.x509), std::string::npos);
+}
+
+namespace {
+  /**
+   * @brief Send USB requests over TLS connections established before pairing changes.
+   */
+  struct UsbHttpsAuthorizationTest: BaseTest {
+    /**
+     * @brief Pair two clients and establish a TLS connection.
+     */
+    void SetUp() override {
+      BaseTest::SetUp();
+      directory = std::filesystem::path(SUNSHINE_TEST_BIN_DIR);
+      original_state = config::nvhttp.file_state;
+      config::nvhttp.file_state = (directory / "usb_authorization.json").string();
+      nvhttp::test_support::reset_client_state();
+      const auto host = crypto::gen_creds("USB authorization host", 2048);
+      client = crypto::gen_creds("USB authorization client", 2048);
+      const auto other = crypto::gen_creds("Other paired client", 2048);
+      client_id = nvhttp::test_support::add_client("client", client.x509, true);
+      nvhttp::test_support::add_client("other", other.x509, true);
+      std::ofstream(directory / "usb_authorization.pem") << host.x509;
+      std::ofstream(directory / "usb_authorization_key.pem") << host.pkey;
+      server = nvhttp::test_support::make_https_server(
+        (directory / "usb_authorization.pem").string(),
+        (directory / "usb_authorization_key.pem").string(),
+        scope,
+        false,
+        [&](const auto &certificate, const auto &address, auto, auto reply) {
+          ++dispatched;
+          reply(200, {{"certificate", certificate}, {"address", address}});
+        }
+      );
+      server->io_service = std::make_shared<boost::asio::io_context>();
+      server->config.address = "127.0.0.1";
+      server->config.port = 0;
+      server->start([&](unsigned short assigned) {
+        port = assigned;
+      });
+      server->io_service->poll();
+      server->io_service->restart();
+      serving = std::jthread([&] {
+        server->io_service->run();
+      });
+      context.set_verify_mode(boost::asio::ssl::verify_none);
+      context.use_certificate_chain(boost::asio::buffer(client.x509));
+      context.use_private_key(boost::asio::buffer(client.pkey), boost::asio::ssl::context::pem);
+      socket = std::make_unique<boost::asio::ssl::stream<tcp::socket>>(io, context);
+      socket->lowest_layer().connect({boost::asio::ip::address_v4::loopback(), port});
+      socket->handshake(boost::asio::ssl::stream_base::client);
+    }
+
+    /**
+     * @brief Drain HTTP callbacks and restore pairing state.
+     */
+    void TearDown() override {
+      socket.reset();
+      server->stop();
+      serving.join();
+      server.reset();
+      nvhttp::test_support::reset_client_state();
+      for (const auto &file : {"usb_authorization.json", "usb_authorization.pem", "usb_authorization_key.pem"}) {
+        std::filesystem::remove(directory / file);
+      }
+      config::nvhttp.file_state = original_state;
+      BaseTest::TearDown();
+    }
+
+    /**
+     * @brief Dispatch a request through the production USB handler.
+     * @param body Serialized request.
+     * @return HTTP response including status and headers.
+     */
+    std::string request(const std::string &body = "{}") {
+      const auto post = "POST /knightbus/session HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+      boost::asio::write(*socket, boost::asio::buffer(post));
+      boost::asio::streambuf response;
+      boost::system::error_code error;
+      boost::asio::read(*socket, response, error);
+      return {boost::asio::buffers_begin(response.data()), boost::asio::buffers_end(response.data())};
+    }
+
+    std::filesystem::path directory;  ///< Fixture output directory.
+    std::string original_state;  ///< Restored state file setting.
+    std::string client_id;  ///< Paired record modified after handshake.
+    crypto::creds_t client;  ///< Client TLS identity.
+    std::atomic_int dispatched = 0;  ///< Requests reaching importer setup.
+    unsigned short port = 0;  ///< Loopback listener port.
+    std::shared_ptr<SimpleWeb::ScopeRunner> scope;  ///< Server callback lifetime.
+    std::unique_ptr<SimpleWeb::ServerBase<nvhttp::SunshineHTTPS>> server;  ///< Production HTTPS handler.
+    std::jthread serving;  ///< HTTPS executor.
+    boost::asio::io_context io;  ///< Client executor.
+    boost::asio::ssl::context context {boost::asio::ssl::context::tls_client};  ///< Client TLS state.
+    std::unique_ptr<boost::asio::ssl::stream<tcp::socket>> socket;  ///< Connection retained across unpairing.
+  };
+}  // namespace
+
+TEST_F(UsbHttpsAuthorizationTest, PairedRequestPreservesIdentityAndFramesJson) {
+  const auto response = request();
+  EXPECT_TRUE(response.starts_with("HTTP/1.1 200"));
+  const auto body = response.substr(response.find("\r\n\r\n") + 4);
+  EXPECT_NE(response.find("Content-Length: " + std::to_string(body.size()) + "\r\n"), std::string::npos);
+  EXPECT_EQ(nlohmann::json::parse(body).at("certificate"), client.x509);
+  EXPECT_EQ(nlohmann::json::parse(body).at("address"), "127.0.0.1");
+  EXPECT_EQ(dispatched, 1);
+}
+
+TEST_F(UsbHttpsAuthorizationTest, UnpairingRejectsRequestsOnAnExistingTlsConnection) {
+  ASSERT_TRUE(nvhttp::unpair_client(client_id));
+  ASSERT_FALSE(nvhttp::get_all_clients().empty());
+  EXPECT_TRUE(request().starts_with("HTTP/1.1 403"));
+  EXPECT_EQ(dispatched, 0);
+}
+
+TEST_F(UsbHttpsAuthorizationTest, DisablingRejectsRequestsOnAnExistingTlsConnection) {
+  ASSERT_TRUE(nvhttp::set_client_enabled(client_id, false));
+  EXPECT_TRUE(request().starts_with("HTTP/1.1 403"));
+  EXPECT_EQ(dispatched, 0);
+}
+
+TEST_F(UsbHttpsAuthorizationTest, DuplicatePairedIdentitiesFailClosed) {
+  ASSERT_TRUE(nvhttp::test_support::duplicate_client(client_id));
+  EXPECT_TRUE(request().starts_with("HTTP/1.1 403"));
+  EXPECT_EQ(dispatched, 0);
+}
+
+TEST_F(UsbHttpsAuthorizationTest, InvalidJsonNeverReachesImporter) {
+  EXPECT_TRUE(request("invalid").starts_with("HTTP/1.1 400"));
+  EXPECT_EQ(dispatched, 0);
+}
+
+TEST_F(UsbHttpsAuthorizationTest, OversizedBodyNeverReachesImporter) {
+  EXPECT_TRUE(request(std::string(knightbus::max_request_bytes + 1, ' ')).starts_with("HTTP/1.1 413"));
+  EXPECT_EQ(dispatched, 0);
+}

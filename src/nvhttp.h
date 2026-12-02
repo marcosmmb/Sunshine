@@ -25,6 +25,11 @@
 // local includes
 #include "crypto.h"
 
+#ifdef SUNSHINE_TESTS
+  // local includes
+  #include "knightbus.h"
+#endif
+
 /**
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
@@ -356,6 +361,12 @@ namespace nvhttp {
    */
   bool set_client_enabled(std::string_view uuid, bool enabled);
   /**
+   * @brief Check current authorization for an exact paired-client identity.
+   * @param certificate PEM-encoded client certificate.
+   * @return Whether exactly one matching paired-client record is enabled.
+   */
+  bool is_client_authorized(std::string_view certificate);
+  /**
    * @brief Get cert by UUID.
    *
    * @param uuid Client UUID being looked up or removed.
@@ -398,12 +409,16 @@ namespace nvhttp {
      * @param certificate_file Path to the server certificate PEM file.
      * @param private_key_file Path to the matching private key PEM file.
      * @param handler_scope Receives the scope runner that prevents destruction during callbacks.
+     * @param certificate_probe Enable a loopback endpoint for certificate isolation tests.
+     * @param usb_setup Optional importer callback for USB endpoint tests.
      * @return HTTPS server ready for test endpoint configuration.
      */
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
-      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
+      bool certificate_probe = false,
+      knightbus::setup_t usb_setup = {}
     );
 
     /**
