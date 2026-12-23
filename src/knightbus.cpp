@@ -22,11 +22,12 @@
 #include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
-#include "third-party/knightbus/knightbus.hpp"
+#ifdef SUNSHINE_KNIGHTBUS
+  #include <knightbus.hpp>
+#endif
 
 namespace knightbus {
   namespace {
-    constexpr uint64_t timeout_ms = 2000;  ///< Per-operation SDK deadline, including pacing.
     constexpr auto poll_interval = std::chrono::seconds(2);  ///< Application-driven activity heartbeat.
     constexpr std::size_t setup_fields = 5;  ///< Version, nonce, exporter and two ports.
     constexpr std::size_t identity_hex_bytes = 64;  ///< SHA-256 fingerprint/nonce text width.
@@ -42,6 +43,9 @@ namespace knightbus {
              value.find_first_not_of("0123456789abcdef") == std::string::npos;
     }
 
+#ifdef SUNSHINE_KNIGHTBUS
+    constexpr uint64_t timeout_ms = 2000;  ///< Per-operation SDK deadline, including pacing.
+
     /**
      * @brief Adapt application JSON to the shared KnightBus activity SDK.
      */
@@ -50,10 +54,10 @@ namespace knightbus {
 
     public:
       /**
-       * @brief Open Sunshine's isolated installed service through the bundled SDK.
+       * @brief Open the shared KnightBus service through Sunshine's private SDK library.
        */
       sdk_t() {
-        client.open(platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll", R"(\\.\pipe\knightbus-sunshine)");
+        client.open(platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll", R"(\\.\pipe\knightbus-control)");
       }
 
       /**
@@ -66,6 +70,7 @@ namespace knightbus {
         return json::parse(client.activity(request.dump(), timeout_ms, cancelled));
       }
     };
+#endif
   }  // namespace
 
   bool valid_request(const json &request) {
@@ -251,8 +256,12 @@ namespace knightbus {
      * @return Process importer.
      */
     manager_t &worker() {
-      static manager_t value([] {
+      static manager_t value([]() -> std::unique_ptr<control_t> {
+#ifdef SUNSHINE_KNIGHTBUS
         return std::make_unique<sdk_t>();
+#else
+        return nullptr;
+#endif
       },
                              nvhttp::is_client_authorized);
       return value;
@@ -268,7 +277,7 @@ namespace knightbus {
   manager_t::~manager_t() = default;
 
   bool enabled() {
-#ifdef _WIN32
+#ifdef SUNSHINE_KNIGHTBUS
     return config::usb.enabled;
 #else
     return false;

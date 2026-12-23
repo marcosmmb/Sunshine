@@ -1,34 +1,17 @@
-# Optional KnightBus SDK distribution; driver installation remains separate.
-set(SUNSHINE_KNIGHTBUS_PACKAGE "" CACHE PATH "KnightBus SDK distribution to include")
-if(SUNSHINE_KNIGHTBUS_PACKAGE)
-    if(NOT WIN32)
-        message(FATAL_ERROR "KnightBus importer packaging is currently Windows-only")
-    endif()
-    set(knightbus_files knightbus.dll knightbusd.exe knightbus.exe knightbus.h knightbus.hpp
-            control-api.md BUILD_VERSION PACKAGE_TYPE LICENSE SHA256SUMS)
-    foreach(file IN LISTS knightbus_files)
-        if(NOT EXISTS "${SUNSHINE_KNIGHTBUS_PACKAGE}/${file}")
-            message(FATAL_ERROR "Incomplete KnightBus SDK distribution: missing ${file}")
-        endif()
-    endforeach()
-    file(READ "${SUNSHINE_KNIGHTBUS_PACKAGE}/PACKAGE_TYPE" knightbus_package_type)
-    string(STRIP "${knightbus_package_type}" knightbus_package_type)
-    if(NOT knightbus_package_type STREQUAL "sdk")
-        message(FATAL_ERROR "Expected a KnightBus SDK distribution")
-    endif()
-    file(STRINGS "${SUNSHINE_KNIGHTBUS_PACKAGE}/SHA256SUMS" knightbus_checksums)
-    foreach(file IN LISTS knightbus_files)
-        if(NOT file STREQUAL "SHA256SUMS")
-            file(SHA256 "${SUNSHINE_KNIGHTBUS_PACKAGE}/${file}" checksum)
-            if(NOT "${checksum}  ${file}" IN_LIST knightbus_checksums)
-                message(FATAL_ERROR "KnightBus checksum mismatch: ${file}")
-            endif()
-        endif()
-        install(FILES "${SUNSHINE_KNIGHTBUS_PACKAGE}/${file}"
-                DESTINATION "tools/knightbus" COMPONENT knightbus)
-    endforeach()
-    set(CPACK_COMPONENT_KNIGHTBUS_DISPLAY_NAME "KnightBus USB components")
-    set(CPACK_COMPONENT_KNIGHTBUS_DESCRIPTION "Optional SDK, service and CLI; install the signed USB driver separately.")
-    set(CPACK_COMPONENT_KNIGHTBUS_GROUP "Tools")
-    set(CPACK_COMPONENT_KNIGHTBUS_DISABLED TRUE)
+# The SDK client loads its private DLL from the same location in build and
+# install trees. The shared service and native drivers are installed separately.
+if(TARGET knightbus_sdk)
+    set(knightbus_runtime "${knightbus_sdk_SOURCE_DIR}/lib/knightbus.dll")
+    set(knightbus_destination "tools/knightbus")
+    configure_file("${knightbus_runtime}" "${CMAKE_BINARY_DIR}/${knightbus_destination}/knightbus.dll" COPYONLY)
+    install(FILES
+            "${knightbus_runtime}"
+            "${knightbus_sdk_SOURCE_DIR}/LICENSE"
+            "${knightbus_sdk_SOURCE_DIR}/THIRD-PARTY-NOTICES.txt"
+            "${knightbus_sdk_SOURCE_DIR}/release.json"
+            DESTINATION "${knightbus_destination}" COMPONENT application)
+    install(DIRECTORY "${knightbus_sdk_SOURCE_DIR}/licenses"
+            DESTINATION "${knightbus_destination}" COMPONENT application)
+    install(DIRECTORY "${knightbus_sdk_SOURCE_DIR}/sources"
+            DESTINATION "${knightbus_destination}" COMPONENT application OPTIONAL)
 endif()

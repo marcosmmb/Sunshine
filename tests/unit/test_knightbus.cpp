@@ -87,6 +87,19 @@ namespace {
   };
 }  // namespace
 
+TEST(KnightBus, ImportRequiresBothSdkSupportAndUserConsent) {
+  const bool original = config::usb.enabled;
+  config::usb.enabled = false;
+  EXPECT_FALSE(knightbus::enabled());
+  config::usb.enabled = true;
+#ifdef SUNSHINE_KNIGHTBUS
+  EXPECT_TRUE(knightbus::enabled());
+#else
+  EXPECT_FALSE(knightbus::enabled());
+#endif
+  config::usb.enabled = original;
+}
+
 TEST(KnightBus, ValidatesBoundedIdentityEnvelopeAndExactExchange) {
   auto request = exchange();
   ASSERT_TRUE(knightbus::valid_request(request));

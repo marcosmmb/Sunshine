@@ -67,6 +67,9 @@ elseif(UNIX)
     endif()
 endif()
 
+# Optional Windows USB importer
+include(${CMAKE_MODULE_PATH}/dependencies/knightbus.cmake)
+
 # libvirtualhid
 CPMGetPackage(libvirtualhid)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES libvirtualhid::libvirtualhid)
