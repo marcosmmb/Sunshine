@@ -25,11 +25,6 @@
 // local includes
 #include "crypto.h"
 
-#ifdef SUNSHINE_TESTS
-  // local includes
-  #include "knightbus.h"
-#endif
-
 /**
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
@@ -113,6 +108,18 @@ namespace nvhttp {
       shutdown(ec);
     }
   };
+
+  /**
+   * @brief Maximum buffered HTTPS request size, including requests with chunked bodies.
+   */
+  constexpr std::size_t MAX_HTTPS_REQUEST_BYTES = 64 * 1024;
+
+  /**
+   * @brief Read the TLS peer certificate for this specific request, including on keep-alive connections.
+   * @param request Request being dispatched.
+   * @return Client certificate in PEM format, or empty if unavailable.
+   */
+  std::string client_certificate(const SimpleWeb::ServerBase<SunshineHTTPS>::Request &request);
 
   /**
    * @brief Enumerates supported pAIR PHASE options.
@@ -409,16 +416,14 @@ namespace nvhttp {
      * @param certificate_file Path to the server certificate PEM file.
      * @param private_key_file Path to the matching private key PEM file.
      * @param handler_scope Receives the scope runner that prevents destruction during callbacks.
-     * @param certificate_probe Enable a loopback endpoint for certificate isolation tests.
-     * @param usb_setup Optional importer callback for USB endpoint tests.
+     * @param request_certificate Require a TLS client certificate without checking the test pairing database.
      * @return HTTPS server ready for test endpoint configuration.
      */
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
       std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
-      bool certificate_probe = false,
-      knightbus::setup_t usb_setup = {}
+      bool request_certificate = false
     );
 
     /**

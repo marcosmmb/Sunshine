@@ -1,13 +1,20 @@
 /**
  * @file tests/unit/test_knightbus.cpp
- * @brief KnightBus identity, policy and lifecycle regressions.
+ * @brief KnightBus identity, ownership and cancellation regressions.
  */
 // test includes
 #include "../tests_common.h"
 
 // standard includes
+#include <chrono>
+#include <filesystem>
+#include <functional>
 #include <future>
+#include <memory>
+#include <semaphore>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 // local includes
@@ -16,74 +23,94 @@
 #include "src/knightbus.h"
 #include "src/nvhttp.h"
 
-using knightbus::json;
-
 namespace {
-  /**
-   * @brief Allow synthetic identities in lifecycle tests.
-   * @return Always true.
-   */
-  bool allow_client(const std::string &) {
-    return true;
-  }
+  using namespace std::chrono_literals;
+  using knightbus::json;
+  using operations = std::vector<std::string>;  ///< Ordered SDK activity names.
+  constexpr auto timeout = 5s;  ///< Bound waits for the worker, including its two-second heartbeat.
+  constexpr auto address = "192.0.2.1";  ///< Stream peer shared by setup and registration.
 
   /**
-   * @brief Return a valid public identity using Sunshine's certificate helper.
-   */
-  json identity() {
-    auto [certificate, key] = crypto::gen_creds("KnightBus test", 2048);
-    auto cert = crypto::x509(certificate);
-    const int length = i2d_X509(cert.get(), nullptr);
-    std::string der(length, '\0');
-    auto *bytes = reinterpret_cast<unsigned char *>(der.data());
-    i2d_X509(cert.get(), &bytes);
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char *>(der.data()), der.size(), digest);
-    auto hex = [](const unsigned char *data, std::size_t size) {
-      constexpr char digits[] = "0123456789abcdef";
-      std::string out;
-      for (std::size_t i = 0; i < size; ++i) {
-        out += digits[data[i] >> 4];
-        out += digits[data[i] & 15];
-      }
-      return out;
-    };
-    return {{"certificate", hex(reinterpret_cast<const unsigned char *>(der.data()), der.size())}, {"fingerprint", hex(digest, sizeof(digest))}};
-  }
-
-  /**
-   * @brief Create a client identity exchange.
+   * @brief Build a client exchange with distinct, synthetic hex fields.
+   * @return A valid application envelope. Certificate verification belongs to the real SDK.
    */
   json exchange() {
-    return {{"version", 1}, {"nonce", std::string(64, 'a')}, {"exporter", identity()}, {"usb_port", 3337}, {"control_port", 3338}};
+    return {
+      {"version", 1},
+      {"nonce", std::string(64, 'a')},
+      {"exporter", {{"certificate", "abcd"}, {"fingerprint", std::string(64, 'b')}}},
+      {"usb_port", 3337},
+      {"control_port", 3338}
+    };
   }
 
   /**
-   * @brief Record SDK management without USB hardware.
+   * @brief Script SDK events and retain observations after the worker closes its handle.
    */
-  class control: public knightbus::control_t {
-  public:
-    json status = identity();  ///< SDK-validated local public identity.
-    std::vector<json> calls;  ///< Ordered activity requests.
-    std::function<void(const std::string &)> hook;  ///< Optional synchronization point.
-    std::string fail;  ///< Operation that fails after dispatch.
-    bool saw_cancellation = false;  ///< Cancellation reaches the activity facade.
+  struct FakeSdk {
+    json identity = {{"certificate", "cafe"}, {"fingerprint", std::string(64, 'c')}};  ///< Local SDK identity.
+    json begin_command;  ///< Import endpoints and exporter.
+    operations calls;  ///< Read only after shutdown or from the calling thread.
+    std::string fail;  ///< Operation to fail after dispatch.
+    bool saw_cancellation = false;  ///< Whether an SDK operation observed cancellation.
+    std::function<void()> after_begin;  ///< Run after the SDK's last setup cancellation check.
+    std::function<void()> during_poll;  ///< Run before the SDK checks for in-flight cancellation.
+    std::counting_semaphore<> polled {0};  ///< Completed polls.
+    std::counting_semaphore<> released {0};  ///< Completed releases.
+    bool block_begin = false;  ///< Pause setup until the test permits it to finish.
+    std::binary_semaphore entered {0};  ///< Setup is waiting for the test.
+    std::binary_semaphore proceed {0};  ///< Permit setup to continue.
 
-    json call(const json &request, const std::function<bool()> &cancelled = {}) override {
-      calls.push_back(request);
-      const auto operation = request.at("operation").get<std::string>();
-      if (hook) {
-        hook(operation);
+    /**
+     * @brief Give the importer its own handle to the test's scripted SDK.
+     */
+    struct Control: knightbus::control_t {
+      FakeSdk &sdk;  ///< State owned by the test.
+
+      /**
+       * @brief Bind the handle to its recorder.
+       * @param sdk Test SDK.
+       */
+      explicit Control(FakeSdk &sdk):
+          sdk(sdk) {}
+
+      /**
+       * @brief Record the command and simulate the SDK's cancellation boundary.
+       * @param request Activity command.
+       * @param cancelled Application cancellation predicate.
+       * @return Local identity for the setup response.
+       */
+      json call(const json &request, const std::function<bool()> &cancelled) override {
+        const auto operation = request.at("operation").get<std::string>();
+        sdk.calls.push_back(operation);
+        if (operation == "begin_import") {
+          sdk.begin_command = request;
+          if (sdk.block_begin) {
+            sdk.entered.release();
+            EXPECT_TRUE(sdk.proceed.try_acquire_for(timeout));
+          }
+        } else if (operation == "poll" && sdk.during_poll) {
+          sdk.during_poll();
+        }
+
+        if (cancelled && cancelled()) {
+          sdk.saw_cancellation = true;
+          throw std::runtime_error("cancelled activity");
+        }
+        if (operation == sdk.fail) {
+          throw std::runtime_error("activity failed");
+        }
+
+        if (operation == "begin_import" && sdk.after_begin) {
+          sdk.after_begin();
+        } else if (operation == "poll") {
+          sdk.polled.release();
+        } else if (operation == "stop") {
+          sdk.released.release();
+        }
+        return {{"identity", sdk.identity}};
       }
-      if (cancelled && cancelled()) {
-        saw_cancellation = true;
-        throw std::runtime_error("cancelled activity");
-      }
-      if (operation == fail) {
-        throw std::runtime_error("activity failed");
-      }
-      return {{"active", operation != "stop"}, {"identity", status}, {"sessions", json::array()}};
-    }
+    };
   };
 }  // namespace
 
@@ -100,289 +127,330 @@ TEST(KnightBus, ImportRequiresBothSdkSupportAndUserConsent) {
   config::usb.enabled = original;
 }
 
-TEST(KnightBus, ValidatesBoundedIdentityEnvelopeAndExactExchange) {
+TEST(KnightBus, DisabledImporterRejectsSetupWithoutLoadingSdk) {
+  const bool original = config::usb.enabled;
+  config::usb.enabled = false;
+  int status = 0;
+  knightbus::stream_started(1, "paired", address);
+  knightbus::setup("paired", address, exchange(), [&](int code, json) {
+    status = code;
+  });
+  knightbus::stream_stopped(1);
+  config::usb.enabled = original;
+  EXPECT_EQ(status, 503);
+}
+
+TEST(KnightBus, SetupRequiresExactlyTheProtocolFields) {
+  ASSERT_TRUE(knightbus::valid_request(exchange()));
+  for (const auto field : {"version", "nonce", "exporter", "usb_port", "control_port"}) {
+    auto request = exchange();
+    request.erase(field);
+    EXPECT_FALSE(knightbus::valid_request(request)) << field;
+  }
   auto request = exchange();
-  ASSERT_TRUE(knightbus::valid_request(request));
-  for (const auto &field : {"version", "nonce", "exporter", "usb_port", "control_port"}) {
-    auto bad = request;
-    bad.erase(field);
-    EXPECT_FALSE(knightbus::valid_request(bad));
-  }
-  for (auto nonce : {"", "aa", "AA", "zz"}) {
-    auto bad = request;
-    bad["nonce"] = nonce;
-    EXPECT_FALSE(knightbus::valid_request(bad));
-  }
-  request["exporter"]["fingerprint"] = "not-hex";
-  EXPECT_FALSE(knightbus::valid_request(request));
-  request = exchange();
-  request["usb_port"] = 80;
-  EXPECT_FALSE(knightbus::valid_request(request));
-  request = exchange();
   request["address"] = "another-host";
   EXPECT_FALSE(knightbus::valid_request(request));
+  for (const auto field : {"version", "usb_port", "control_port"}) {
+    auto changed = exchange();
+    changed[field] = 80;
+    EXPECT_FALSE(knightbus::valid_request(changed)) << field;
+  }
 }
 
-TEST(KnightBus, ExchangeBindsPeerAddressAndReturnsNonce) {
-  control sdk;
-  knightbus::importer_t importer(sdk);
+TEST(KnightBus, NonceAndFingerprintRequireFixedWidthLowercaseHex) {
+  for (const auto &invalid : json::array({nullptr, 42, "", "aa", "AA", "zz", std::string(64, 'A'), std::string(64, 'z')})) {
+    auto request = exchange();
+    request["nonce"] = invalid;
+    EXPECT_FALSE(knightbus::valid_request(request)) << invalid;
+    request = exchange();
+    request["exporter"]["fingerprint"] = invalid;
+    EXPECT_FALSE(knightbus::valid_request(request)) << invalid;
+  }
+}
+
+TEST(KnightBus, CertificateRequiresBoundedWholeBytes) {
+  auto request = exchange();
+  auto &certificate = request["exporter"]["certificate"];
+  for (const auto invalid : {"", "a", "AA", "gg"}) {
+    certificate = invalid;
+    EXPECT_FALSE(knightbus::valid_request(request)) << invalid;
+  }
+  certificate = std::string(2 * 16 * 1024, 'a');
+  EXPECT_TRUE(knightbus::valid_request(request));
+  certificate = certificate.get<std::string>() + "aa";
+  EXPECT_FALSE(knightbus::valid_request(request));
+  request["exporter"].erase("certificate");
+  EXPECT_FALSE(knightbus::valid_request(request));
+}
+
+namespace {
+  /**
+   * @brief Run importer commands synchronously against a recording handle.
+   */
+  struct ImporterTest: BaseTest {
+    FakeSdk sdk;  ///< Recorded activity.
+    FakeSdk::Control control {sdk};  ///< Connection outliving the importer.
+    bool cancelled = false;  ///< Simulated stream stop.
+    knightbus::importer_t importer {control, [this] {
+                                      return cancelled;
+                                    }};  ///< Activity under test.
+  };
+}  // namespace
+
+TEST_F(ImporterTest, SetupUsesStreamEndpointsAndEchoesNonce) {
   const auto request = exchange();
   const auto response = importer.begin(request, "2001:db8::1");
+  EXPECT_EQ(response.at("version"), 1);
   EXPECT_EQ(response.at("nonce"), request.at("nonce"));
-  EXPECT_EQ(response.at("importer"), sdk.status);
-  ASSERT_EQ(sdk.calls.size(), 1);
-  EXPECT_EQ(sdk.calls.back().at("usb"), "[2001:db8::1]:3337");
-  EXPECT_EQ(sdk.calls.back().at("control"), "[2001:db8::1]:3338");
-  EXPECT_EQ(sdk.calls.back().at("peer"), request.at("exporter"));
-  EXPECT_THROW(importer.begin(request, "127.0.0.1"), std::invalid_argument);
-  importer.poll();
-  EXPECT_EQ(sdk.calls.back().at("operation"), "poll");
-  importer.stop();
-  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
-  const auto count = sdk.calls.size();
-  importer.stop();
-  importer.poll();
-  EXPECT_EQ(sdk.calls.size(), count);
+  EXPECT_EQ(response.at("importer"), sdk.identity);
+  EXPECT_EQ(sdk.begin_command.at("usb"), "[2001:db8::1]:3337");
+  EXPECT_EQ(sdk.begin_command.at("control"), "[2001:db8::1]:3338");
+  EXPECT_EQ(sdk.begin_command.at("peer"), request.at("exporter"));
+  EXPECT_THROW(importer.begin(request, address), std::invalid_argument);
+  EXPECT_EQ(sdk.calls, operations {"begin_import"});
 }
 
-TEST(KnightBus, SdkFailureStillAllowsExplicitActivityCleanup) {
-  control sdk;
-  sdk.fail = "begin_import";
-  knightbus::importer_t importer(sdk);
-  EXPECT_THROW(importer.begin(exchange(), "127.0.0.1"), std::runtime_error);
+TEST_F(ImporterTest, OnlyAnOwnedActivityCanPollOrStop) {
+  importer.poll();
+  importer.begin(exchange(), address);
+  importer.poll();
   importer.stop();
-  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+  importer.stop();
+  importer.poll();
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "poll", "stop"}));
 }
 
-TEST(KnightBus, RejectsMalformedSetupBeforeSdkCalls) {
-  control sdk;
-  knightbus::importer_t importer(sdk);
+TEST_F(ImporterTest, RejectsMalformedSetupBeforeSdkCalls) {
   auto request = exchange();
   request["version"] = 2;
-  EXPECT_THROW(importer.begin(request, "127.0.0.1"), std::invalid_argument);
+  EXPECT_THROW(importer.begin(request, address), std::invalid_argument);
   EXPECT_THROW(importer.begin(exchange(), "0.0.0.0"), std::invalid_argument);
   EXPECT_THROW(importer.begin(exchange(), "224.0.0.1"), std::invalid_argument);
   EXPECT_TRUE(sdk.calls.empty());
 }
 
-TEST(KnightBus, CancellationIsPassedToSdkAndDoesNotBlockCleanup) {
-  control sdk;
-  bool cancelled = false;
-  knightbus::importer_t importer(sdk, [&] {
-    return cancelled;
-  });
-  importer.begin(exchange(), "127.0.0.1");
+TEST_F(ImporterTest, CancellationInterruptsPollButAllowsRelease) {
+  importer.begin(exchange(), address);
   cancelled = true;
   EXPECT_THROW(importer.poll(), std::runtime_error);
   EXPECT_TRUE(sdk.saw_cancellation);
   importer.stop();
-  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "poll", "stop"}));
 }
 
 namespace {
   /**
-   * @brief Keep observable fake control state outside the worker handle.
+   * @brief Exercise the real manager and worker with a test-owned SDK.
    */
-  class borrowed_control: public knightbus::control_t {
-  public:
-    control &sdk;  ///< Test-owned control.
+  struct UsbWorkerTest: BaseTest {
+    FakeSdk sdk;  ///< Retained across worker shutdown.
+    bool available = true;  ///< Simulate an unavailable SDK.
+    int opens = 0;  ///< Number of SDK factory calls.
+    std::string certificate = "paired";  ///< Default stream owner.
+    std::weak_ptr<std::promise<int>> response;  ///< Lifetime of the last queued reply.
 
-    explicit borrowed_control(control &sdk):
-        sdk(sdk) {}
+    knightbus::manager_t::authorize_t authorize = [](const auto &) {
+      return true;
+    };  ///< Tests can replace the policy before submitting work.
 
-    json call(const json &request, const std::function<bool()> &cancelled = {}) override {
-      return sdk.call(request, cancelled);
+    knightbus::manager_t manager {
+      [this] {
+        ++opens;
+        return available ? std::make_unique<FakeSdk::Control>(sdk) : nullptr;
+      },
+      [this](const auto &owner) {
+        return authorize(owner);
+      }
+    };  ///< Destroyed before its test dependencies.
+
+    /**
+     * @brief Submit an exchange and keep the callback state alive across test failures.
+     * @param owner Certificate presented by the client.
+     * @param peer HTTPS peer address.
+     * @param body Setup envelope.
+     * @return Future HTTP status.
+     */
+    std::future<int> submit(const std::string &owner, const std::string &peer, json body) {
+      auto result = std::make_shared<std::promise<int>>();
+      response = result;
+      auto status = result->get_future();
+      manager.setup(owner, peer, std::move(body), [result](int code, json) {
+        result->set_value(code);
+      });
+      return status;
+    }
+
+    /**
+     * @brief Send a client exchange and bound the wait for its reply.
+     * @param owner Client certificate.
+     * @param peer HTTPS peer address.
+     * @param body Setup envelope.
+     * @return HTTP status.
+     */
+    int setup_as(const std::string &owner, const std::string &peer = address, json body = exchange()) {
+      auto status = submit(owner, peer, std::move(body));
+      if (status.wait_for(timeout) != std::future_status::ready) {
+        ADD_FAILURE() << "USB setup timed out";
+        return 0;
+      }
+      return status.get();
+    }
+
+    /**
+     * @brief Send a valid exchange for the stream owner.
+     * @param peer HTTPS peer address.
+     * @return HTTP status.
+     */
+    int setup(const std::string &peer = address) {
+      return setup_as(certificate, peer);
     }
   };
 }  // namespace
 
-TEST(KnightBus, WorkerRequiresUniqueMatchingStreamAndNeverLoadsSdkForRejections) {
-  int opened = 0;
-  knightbus::manager_t manager([&]() -> std::unique_ptr<knightbus::control_t> {
-    ++opened;
-    return nullptr;
-  },
-                               allow_client);
-  const auto request = exchange();
-  auto check = [&](const std::string &cert, const std::string &address, json body, int expected) {
-    int code = 0;
-    manager.setup(cert, address, std::move(body), [&](int status, json) {
-      code = status;
-    });
-    EXPECT_EQ(code, expected);
-  };
-  check("paired", "127.0.0.1", request, 409);
-  manager.stream_started(1, "", "127.0.0.1");
-  check("", "127.0.0.1", request, 409);
-  manager.stream_started(1, "paired", "127.0.0.1");
-  check("unknown", "127.0.0.1", request, 409);
-  check("paired", "127.0.0.2", request, 409);
-  check("paired", "127.0.0.1", json::object(), 400);
-  manager.stream_started(2, "paired", "127.0.0.1");
-  check("paired", "127.0.0.1", request, 409);
+TEST_F(UsbWorkerTest, RejectsUnownedAndAmbiguousStreamsBeforeOpeningSdk) {
+  EXPECT_EQ(setup(), 409);
+  manager.stream_started(1, "", address);
+  EXPECT_EQ(setup_as(""), 409);
+
+  manager.stream_started(1, certificate, address);
+  EXPECT_EQ(setup_as("unknown"), 409);
+  EXPECT_EQ(setup("192.0.2.2"), 409);
+  EXPECT_EQ(setup_as(certificate, address, json::object()), 400);
+
+  manager.stream_started(2, certificate, address);
+  EXPECT_EQ(setup(), 409);
   manager.stream_stopped(1);
   manager.stream_stopped(2);
   manager.stream_stopped(3);
-  check("paired", "127.0.0.1", request, 409);
-  EXPECT_EQ(opened, 0);
+  EXPECT_EQ(setup(), 409);
+  EXPECT_EQ(opens, 0);
 }
 
-TEST(KnightBus, WorkerReleasesOnStreamStopAndRejectsCompetingPair) {
-  control sdk;
-  std::promise<void> polled;
-  sdk.hook = [&](const std::string &operation) {
-    if (operation == "poll") {
-      polled.set_value();
-    }
-  };
-  knightbus::manager_t manager([&] {
-    return std::make_unique<borrowed_control>(sdk);
-  },
-                               allow_client);
-  manager.stream_started(1, "paired", "127.0.0.1");
-  manager.stream_started(2, "other", "127.0.0.2");
-  std::promise<int> response;
-  auto response_owner = std::make_shared<int>(0);
-  std::weak_ptr<int> response_lifetime = response_owner;
-  manager.setup("paired", "127.0.0.1", exchange(), [&, response_owner = std::move(response_owner)](int code, json) {
-    response.set_value(code);
-  });
-  auto ready = response.get_future();
-  ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  EXPECT_EQ(ready.get(), 200);
-  EXPECT_EQ(polled.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  EXPECT_TRUE(response_lifetime.expired());
-  int rejected = 0;
-  manager.setup("other", "127.0.0.2", exchange(), [&](int code, json) {
-    rejected = code;
-  });
-  EXPECT_EQ(rejected, 409);
+TEST_F(UsbWorkerTest, ReleasesResponseBeforePollingAndActivityOnStreamStop) {
+  manager.stream_started(1, certificate, address);
+  manager.stream_started(2, "other", "192.0.2.2");
+  ASSERT_EQ(setup(), 200);
+  ASSERT_TRUE(sdk.polled.try_acquire_for(timeout));
+  EXPECT_TRUE(response.expired());
+  EXPECT_EQ(setup_as("other", "192.0.2.2"), 409);
   manager.stream_stopped(1);
-  manager.shutdown();
-  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+  EXPECT_TRUE(sdk.released.try_acquire_for(timeout));
 }
 
-TEST(KnightBus, StopDuringSetupCannotPublishIntoReplacementStream) {
-  control sdk;
-  std::promise<void> leased;
-  std::promise<void> proceed;
-  auto continuation = proceed.get_future();
-  sdk.hook = [&](const std::string &operation) {
-    if (operation == "begin_import") {
-      leased.set_value();
-      continuation.wait_for(std::chrono::seconds(3));
-    }
+TEST_F(UsbWorkerTest, StreamStoppedDuringAuthorizationCannotOpenSdk) {
+  manager.stream_started(1, certificate, address);
+  authorize = [&](const auto &) {
+    manager.stream_stopped(1);
+    return true;
   };
-  knightbus::manager_t manager([&] {
-    return std::make_unique<borrowed_control>(sdk);
-  },
-                               allow_client);
-  manager.stream_started(1, "paired", "127.0.0.1");
-  std::promise<int> response;
-  manager.setup("paired", "127.0.0.1", exchange(), [&](int code, json) {
-    response.set_value(code);
-  });
-  EXPECT_EQ(leased.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  manager.stream_started(1, "paired", "127.0.0.1");
-  proceed.set_value();
-  auto ready = response.get_future();
-  ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  EXPECT_EQ(ready.get(), 503);
-  manager.shutdown();
-  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+  EXPECT_EQ(setup(), 503);
+  EXPECT_EQ(opens, 0);
 }
 
-TEST(KnightBus, MissingSdkFailsOnlyUsbAndShutdownRejectsFurtherSetup) {
-  knightbus::manager_t manager([]() -> std::unique_ptr<knightbus::control_t> {
-    return nullptr;
-  },
-                               allow_client);
-  manager.stream_started(1, "paired", "127.0.0.1");
-  std::promise<int> response;
-  manager.setup("paired", "127.0.0.1", exchange(), [&](int code, json) {
-    response.set_value(code);
-  });
-  auto ready = response.get_future();
-  ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  EXPECT_EQ(ready.get(), 503);
-  manager.shutdown();
-  int rejected = 0;
-  manager.setup("paired", "127.0.0.1", exchange(), [&](int code, json) {
-    rejected = code;
-  });
-  EXPECT_EQ(rejected, 409);
-}
-
-TEST(KnightBus, MatchesMappedIpv4AddressesInEitherDirection) {
-  for (const bool mapped_stream : {false, true}) {
-    control sdk;
-    knightbus::manager_t manager([&] {
-      return std::make_unique<borrowed_control>(sdk);
-    },
-                                 allow_client);
-    manager.stream_started(1, "paired", mapped_stream ? "::ffff:192.0.2.1" : "192.0.2.1");
-    std::promise<int> response;
-    manager.setup("paired", mapped_stream ? "192.0.2.1" : "::ffff:192.0.2.1", exchange(), [&](int code, json) {
-      response.set_value(code);
-    });
-    auto ready = response.get_future();
-    ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-    EXPECT_EQ(ready.get(), 200);
-    manager.shutdown();
-    EXPECT_EQ(sdk.calls[0].at("usb"), "192.0.2.1:3337");
-  }
-}
-
-TEST(KnightBus, ShutdownJoinsPendingSetupAndDestroysItsResponseBeforeReturning) {
-  control sdk;
-  std::promise<void> entered;
-  std::promise<void> proceed;
-  auto continuation = proceed.get_future();
-  sdk.hook = [&](const std::string &operation) {
-    if (operation == "begin_import") {
-      entered.set_value();
-      continuation.wait();
-    }
+TEST_F(UsbWorkerTest, ReplacementStreamCannotInheritPendingSetup) {
+  manager.stream_started(1, certificate, address);
+  sdk.after_begin = [&] {
+    manager.stream_started(1, certificate, address);
   };
-  knightbus::manager_t manager([&] {
-    return std::make_unique<borrowed_control>(sdk);
-  },
-                               allow_client);
-  manager.stream_started(1, "paired", "127.0.0.1");
-  auto owner = std::make_shared<int>(0);
-  std::weak_ptr<int> lifetime = owner;
-  int status = 0;
-  manager.setup("paired", "127.0.0.1", exchange(), [&, owner = std::move(owner)](int code, json) {
-    status = code;
+  EXPECT_EQ(setup(), 503);
+  manager.shutdown();
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "stop"}));
+}
+
+TEST_F(UsbWorkerTest, MissingSdkFailsOnlyUsbAndShutdownRejectsFurtherSetup) {
+  available = false;
+  manager.stream_started(1, certificate, address);
+  EXPECT_EQ(setup(), 503);
+  manager.shutdown();
+  EXPECT_EQ(setup(), 409);
+}
+
+TEST_F(UsbWorkerTest, FailedSetupStillReleasesPartialActivity) {
+  sdk.fail = "begin_import";
+  manager.stream_started(1, certificate, address);
+  EXPECT_EQ(setup(), 503);
+  manager.shutdown();
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "stop"}));
+}
+
+TEST_F(UsbWorkerTest, DisconnectedClientReleasesActivityWithoutASecondReply) {
+  manager.stream_started(1, certificate, address);
+  int replies = 0;
+  manager.setup(certificate, address, exchange(), [&](int status, json) {
+    ++replies;
+    EXPECT_EQ(status, 200);
+    throw std::runtime_error("connection closed");
   });
-  auto unblock = util::fail_guard([&] {
-    proceed.set_value();
-  });
-  ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  EXPECT_TRUE(sdk.released.try_acquire_for(timeout));
+  manager.shutdown();
+  EXPECT_EQ(replies, 1);
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "stop"}));
+}
+
+TEST_F(UsbWorkerTest, FailedReleaseDoesNotAbortShutdown) {
+  sdk.fail = "stop";
+  manager.stream_started(1, certificate, address);
+  ASSERT_EQ(setup(), 200);
+  manager.shutdown();
+  EXPECT_EQ(sdk.calls.back(), "stop");
+}
+
+TEST_F(UsbWorkerTest, MappedStreamMatchesIpv4Request) {
+  manager.stream_started(1, certificate, "::ffff:192.0.2.1");
+  ASSERT_EQ(setup(), 200);
+  manager.shutdown();
+  EXPECT_EQ(sdk.begin_command.at("usb"), "192.0.2.1:3337");
+}
+
+TEST_F(UsbWorkerTest, MappedRequestMatchesIpv4Stream) {
+  manager.stream_started(1, certificate, address);
+  ASSERT_EQ(setup("::ffff:192.0.2.1"), 200);
+  manager.shutdown();
+  EXPECT_EQ(sdk.begin_command.at("usb"), "192.0.2.1:3337");
+}
+
+TEST_F(UsbWorkerTest, ShutdownWaitsForPendingSetupAndReleasesItsResponse) {
+  sdk.block_begin = true;
+  manager.stream_started(1, certificate, address);
+  auto status = submit(certificate, address, exchange());
+  ASSERT_TRUE(sdk.entered.try_acquire_for(timeout));
   auto stopped = std::async(std::launch::async, [&] {
     manager.shutdown();
   });
-  EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-  EXPECT_FALSE(lifetime.expired());
-  proceed.set_value();
-  unblock.disable();
-  EXPECT_EQ(stopped.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  EXPECT_EQ(status, 503);
-  EXPECT_TRUE(lifetime.expired());
-  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+  EXPECT_EQ(stopped.wait_for(50ms), std::future_status::timeout);
+  EXPECT_FALSE(response.expired());
+  sdk.proceed.release();
+  stopped.get();
+  EXPECT_EQ(status.get(), 503);
+  EXPECT_TRUE(response.expired());
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "stop"}));
 }
 
 namespace {
   /**
-   * @brief Exercise importer cancellation against real paired-client state.
+   * @brief Ways an existing stream can lose its unique enabled pairing.
    */
-  class UsbRevocationTest: public BaseTest, public testing::WithParamInterface<int> {
-  protected:
+  enum class PairingChange {
+    unpair,  ///< Remove the owner.
+    disable,  ///< Disable the owner.
+    erase_all,  ///< Clear every pairing.
+    duplicate  ///< Make the owner's identity ambiguous.
+  };
+
+  /**
+   * @brief Run worker cancellation against real paired-client state.
+   */
+  struct UsbRevocationTest: UsbWorkerTest, testing::WithParamInterface<PairingChange> {
+    std::string original_state;  ///< State-file setting restored after the test.
+    std::string other;  ///< Unrelated paired identity.
+    std::string client;  ///< Owner's pairing record.
+
     /**
-     * @brief Isolate persistent state and pair an owner and an unrelated client.
+     * @brief Pair two clients and register a stream owned by the first.
      */
     void SetUp() override {
-      BaseTest::SetUp();
+      UsbWorkerTest::SetUp();
+      authorize = nvhttp::is_client_authorized;
       original_state = config::nvhttp.file_state;
       config::nvhttp.file_state = (std::filesystem::path(SUNSHINE_TEST_BIN_DIR) / "usb_revocation.json").string();
       nvhttp::test_support::reset_client_state();
@@ -390,151 +458,79 @@ namespace {
       client = nvhttp::test_support::add_client("owner", certificate, true);
       other = crypto::gen_creds("Other client", 2048).x509;
       nvhttp::test_support::add_client("other", other, true);
+      manager.stream_started(1, certificate, address);
     }
 
     /**
-     * @brief Remove test state and restore the state-file setting.
+     * @brief Join the worker before removing pairing state.
      */
     void TearDown() override {
+      manager.shutdown();
       nvhttp::test_support::reset_client_state();
       std::filesystem::remove(config::nvhttp.file_state);
       config::nvhttp.file_state = original_state;
-      BaseTest::TearDown();
+      UsbWorkerTest::TearDown();
     }
 
     /**
-     * @brief Remove the owner's unique enabled pairing through production operations.
+     * @brief Apply the selected pairing change while leaving the stream running.
      */
     void revoke() {
       switch (GetParam()) {
-        case 0:
+        case PairingChange::unpair:
           EXPECT_TRUE(nvhttp::unpair_client(client));
           break;
-        case 1:
+        case PairingChange::disable:
           EXPECT_TRUE(nvhttp::set_client_enabled(client, false));
           break;
-        case 2:
+        case PairingChange::erase_all:
           nvhttp::erase_all_clients();
           break;
-        case 3:
+        case PairingChange::duplicate:
           EXPECT_TRUE(nvhttp::test_support::duplicate_client(client));
           break;
       }
       EXPECT_FALSE(nvhttp::is_client_authorized(certificate));
-      EXPECT_EQ(nvhttp::is_client_authorized(other), GetParam() != 2);
+      EXPECT_EQ(nvhttp::is_client_authorized(other), GetParam() != PairingChange::erase_all);
     }
-
-    std::string original_state;  ///< Restored state-file setting.
-    std::string certificate;  ///< Stream owner's TLS identity.
-    std::string other;  ///< Unrelated paired identity.
-    std::string client;  ///< Owner's pairing record.
   };
 }  // namespace
 
 TEST_P(UsbRevocationTest, RevokedOwnerCannotBeginQueuedSetup) {
-  int opened = 0;
-  knightbus::manager_t manager([&]() -> std::unique_ptr<knightbus::control_t> {
-    ++opened;
-    return nullptr;
-  },
-                               nvhttp::is_client_authorized);
-  manager.stream_started(1, certificate, "127.0.0.1");
   revoke();
-  std::promise<int> response;
-  manager.setup(certificate, "127.0.0.1", exchange(), [&](int code, json) {
-    response.set_value(code);
-  });
-  auto ready = response.get_future();
-  ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  EXPECT_EQ(ready.get(), 503);
-  manager.shutdown();
-  EXPECT_EQ(opened, 0);
+  EXPECT_EQ(setup(), 503);
+  EXPECT_EQ(opens, 0);
 }
 
-TEST_P(UsbRevocationTest, RevocationDuringSetupCannotPublishSuccess) {
-  control sdk;
-  knightbus::manager_t manager([&] {
-    return std::make_unique<borrowed_control>(sdk);
-  },
-                               [&](const std::string &owner) {
-                                 const bool authorized = nvhttp::is_client_authorized(owner);
-                                 // Simulate revocation immediately after the SDK's final cancellation check.
-                                 if (sdk.calls.size() == 1 && authorized) {
-                                   revoke();
-                                 }
-                                 return authorized;
-                               });
-  manager.stream_started(1, certificate, "127.0.0.1");
-  std::promise<int> response;
-  manager.setup(certificate, "127.0.0.1", exchange(), [&](int code, json) {
-    response.set_value(code);
-  });
-  auto ready = response.get_future();
-  ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  EXPECT_EQ(ready.get(), 503);
-  manager.shutdown();
-  ASSERT_EQ(sdk.calls.size(), 2);
-  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
-}
-
-TEST_P(UsbRevocationTest, RevocationReleasesActiveImportWithoutStoppingStream) {
-  control sdk;
-  std::promise<void> polled;
-  std::promise<void> released;
-  sdk.hook = [&](const std::string &operation) {
-    if (operation == "stop") {
-      released.set_value();
-    }
+TEST_P(UsbRevocationTest, RevocationAfterSdkSetupPreventsSuccessReply) {
+  sdk.after_begin = [&] {
+    revoke();
   };
-  knightbus::manager_t manager([&] {
-    return std::make_unique<borrowed_control>(sdk);
-  },
-                               [&](const std::string &owner) {
-                                 const bool authorized = nvhttp::is_client_authorized(owner);
-                                 if (sdk.calls.size() == 2 && authorized) {
-                                   polled.set_value();
-                                 }
-                                 return authorized;
-                               });
-  manager.stream_started(1, certificate, "127.0.0.1");
-  std::promise<int> response;
-  manager.setup(certificate, "127.0.0.1", exchange(), [&](int code, json) {
-    response.set_value(code);
-  });
-  auto ready = response.get_future();
-  ASSERT_EQ(ready.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  EXPECT_EQ(ready.get(), 200);
-  ASSERT_EQ(polled.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  revoke();
-  EXPECT_EQ(released.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  EXPECT_EQ(setup(), 503);
   manager.shutdown();
-  ASSERT_EQ(sdk.calls.size(), 3);
-  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "stop"}));
+}
+
+TEST_P(UsbRevocationTest, RevocationBetweenPollsReleasesActivityBeforeNextPoll) {
+  ASSERT_EQ(setup(), 200);
+  ASSERT_TRUE(sdk.polled.try_acquire_for(timeout));
+  revoke();
+  ASSERT_TRUE(sdk.released.try_acquire_for(timeout));
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "poll", "stop"}));
 }
 
 TEST_P(UsbRevocationTest, RevocationCancelsAnInFlightSdkOperation) {
-  control sdk;
-  std::promise<void> released;
-  sdk.hook = [&](const std::string &operation) {
-    if (operation == "poll") {
-      revoke();
-    } else if (operation == "stop") {
-      released.set_value();
-    }
+  sdk.during_poll = [&] {
+    revoke();
   };
-  knightbus::manager_t manager([&] {
-    return std::make_unique<borrowed_control>(sdk);
-  },
-                               nvhttp::is_client_authorized);
-  manager.stream_started(1, certificate, "127.0.0.1");
-  manager.setup(certificate, "127.0.0.1", exchange(), [](int code, json) {
-    EXPECT_EQ(code, 200);
-  });
-  EXPECT_EQ(released.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  manager.shutdown();
+  ASSERT_EQ(setup(), 200);
+  ASSERT_TRUE(sdk.released.try_acquire_for(timeout));
   EXPECT_TRUE(sdk.saw_cancellation);
-  ASSERT_EQ(sdk.calls.size(), 3);
-  EXPECT_EQ(sdk.calls.back().at("operation"), "stop");
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "poll", "stop"}));
 }
 
-INSTANTIATE_TEST_SUITE_P(PairingChanges, UsbRevocationTest, testing::Values(0, 1, 2, 3));
+INSTANTIATE_TEST_SUITE_P(
+  PairingChanges,
+  UsbRevocationTest,
+  testing::Values(PairingChange::unpair, PairingChange::disable, PairingChange::erase_all, PairingChange::duplicate)
+);

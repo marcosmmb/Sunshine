@@ -331,11 +331,11 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Allow USB devices authorized by the paired client during streaming (Windows x64 only).
-            The standard x64 build includes the KnightBus runtime. Install the
-            <a href="https://github.com/marcosmmb/knightbus/blob/v0.2.0-rc.1/docs/releases.md">KnightBus service</a>
-            and signed USB/IP driver separately.
-            USB status appears in Sunshine's log. Normal streaming works without KnightBus.
+            Allow the paired client to share USB devices during a stream (Windows x64 only).
+            Sunshine bundles <code>tools/knightbus/knightbus.dll</code>.
+            Install the signed USB/IP UDE driver and the
+            <a href="https://github.com/marcosmmb/knightbus/blob/v0.2.0-rc.1/docs/releases.md#install-and-remove-components">KnightBus service</a>
+            for the streaming account. Use the default pipe `\\.\pipe\knightbus-control`.
         </td>
     </tr>
     <tr>

@@ -20,6 +20,7 @@
 // local includes
 #include <src/config.h>
 #include <src/crypto.h>
+#include <src/knightbus_http.h>
 #include <src/nvhttp.h>
 
 namespace {
@@ -174,6 +175,10 @@ TEST(HttpsClientIdentity, RequestsUseTheirOwnCertificateAfterAnotherClientHandsh
   std::ofstream(key) << host.pkey;
   std::shared_ptr<SimpleWeb::ScopeRunner> scope;
   auto server = nvhttp::test_support::make_https_server(certificate.string(), key.string(), scope, true);
+  server->resource["^/certificate$"]["GET"] = [](auto response, auto request) {
+    const nlohmann::json body = {{"certificate", nvhttp::client_certificate(*request)}};
+    response->write(body.dump());
+  };
   server->io_service = std::make_shared<boost::asio::io_context>();
   server->config.address = "127.0.0.1";
   server->config.port = 0;
@@ -251,12 +256,12 @@ namespace {
         (directory / "usb_authorization.pem").string(),
         (directory / "usb_authorization_key.pem").string(),
         scope,
-        false,
-        [&](const auto &certificate, const auto &address, auto, auto reply) {
-          ++dispatched;
-          reply(200, {{"certificate", certificate}, {"address", address}});
-        }
+        true
       );
+      knightbus::configure_http(*server, [&](const auto &certificate, const auto &address, auto, auto reply) {
+        ++dispatched;
+        reply(200, {{"certificate", certificate}, {"address", address}});
+      });
       server->io_service = std::make_shared<boost::asio::io_context>();
       server->config.address = "127.0.0.1";
       server->config.port = 0;
@@ -281,8 +286,12 @@ namespace {
      */
     void TearDown() override {
       socket.reset();
-      server->stop();
-      serving.join();
+      if (server) {
+        server->stop();
+      }
+      if (serving.joinable()) {
+        serving.join();
+      }
       server.reset();
       nvhttp::test_support::reset_client_state();
       for (const auto &file : {"usb_authorization.json", "usb_authorization.pem", "usb_authorization_key.pem"}) {
@@ -356,6 +365,6 @@ TEST_F(UsbHttpsAuthorizationTest, InvalidJsonNeverReachesImporter) {
 }
 
 TEST_F(UsbHttpsAuthorizationTest, OversizedBodyNeverReachesImporter) {
-  EXPECT_TRUE(request(std::string(knightbus::max_request_bytes + 1, ' ')).starts_with("HTTP/1.1 413"));
+  EXPECT_TRUE(request(std::string(nvhttp::MAX_HTTPS_REQUEST_BYTES + 1, ' ')).starts_with("HTTP/1.1 413"));
   EXPECT_EQ(dispatched, 0);
 }

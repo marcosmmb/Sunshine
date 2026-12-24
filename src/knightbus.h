@@ -5,10 +5,7 @@
 #pragma once
 
 // standard includes
-#include <atomic>
-#include <chrono>
 #include <cstdint>
-#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -18,11 +15,10 @@
 
 namespace knightbus {
   using json = nlohmann::json;  ///< SDK management JSON.
-  using setup_t = std::function<void(const std::string &, const std::string &, json, std::function<void(int, json)>)>;  ///< Paired exchange dispatch.
+  using reply_t = std::function<void(int, json)>;  ///< Complete a setup request once and release its response.
   constexpr int protocol_version = 1;  ///< Client identity exchange version.
   constexpr uint16_t usb_port = 3337;  ///< Exporter USB transport port.
   constexpr uint16_t control_port = 3338;  ///< Exporter management port.
-  constexpr std::size_t max_request_bytes = 64 * 1024;  ///< Bounded identity exchange.
 
   /**
    * @brief Injectable management interface; never carries USB transfers.
@@ -33,6 +29,7 @@ namespace knightbus {
      * @brief Release the control connection.
      */
     virtual ~control_t() = default;
+
     /**
      * @brief Execute a bounded SDK request.
      * @param request Management request.
@@ -53,6 +50,14 @@ namespace knightbus {
      * @param cancelled Stream cancellation predicate.
      */
     explicit importer_t(control_t &control, std::function<bool()> cancelled = {});
+    importer_t(const importer_t &) = delete;  ///< An activity has a single owner.
+    importer_t &operator=(const importer_t &) = delete;  ///< Ownership cannot be reassigned.
+
+    /**
+     * @brief Release even a partially established activity before the SDK handle closes.
+     */
+    ~importer_t();
+
     /**
      * @brief Enroll the exporter and reserve an idle importer.
      * @param request Paired identity exchange.
@@ -60,10 +65,12 @@ namespace knightbus {
      * @return Nonce and importer identity.
      */
     json begin(const json &request, const std::string &address);
+
     /**
      * @brief Renew ownership and reconcile exporter-approved devices.
      */
     void poll();
+
     /**
      * @brief Release this activity without touching standalone imports.
      */
@@ -72,7 +79,7 @@ namespace knightbus {
   private:
     control_t &control;  ///< Serialized SDK activity connection.
     std::function<bool()> cancelled;  ///< Application liveness signal.
-    bool owned = false;  ///< Includes a failed begin until explicit cleanup.
+    bool needs_stop = false;  ///< A failed begin may still have reserved the importer.
   };
 
   /**
@@ -88,10 +95,12 @@ namespace knightbus {
      * @param authorize Check whether the stream owner's certificate remains authorized.
      */
     manager_t(factory_t factory, authorize_t authorize);
+
     /**
      * @brief Stop the worker and release its resources.
      */
     ~manager_t();
+
     /**
      * @brief Record one authenticated running stream.
      * @param id Stream incarnation.
@@ -99,11 +108,13 @@ namespace knightbus {
      * @param address Stream peer address.
      */
     void stream_started(uint32_t id, const std::string &certificate, const std::string &address);
+
     /**
      * @brief Cancel the matching stream incarnation.
      * @param id Stream incarnation.
      */
     void stream_stopped(uint32_t id);
+
     /**
      * @brief Queue an exchange only for its unique running owner.
      * @param certificate Paired client certificate.
@@ -111,7 +122,8 @@ namespace knightbus {
      * @param request Identity exchange.
      * @param reply HTTP completion callback.
      */
-    void setup(const std::string &certificate, const std::string &address, json request, std::function<void(int, json)> reply);
+    void setup(const std::string &certificate, const std::string &address, json request, reply_t reply);
+
     /**
      * @brief Cancel all work and wait for bounded SDK calls to finish.
      */
@@ -128,11 +140,13 @@ namespace knightbus {
    * @return Whether all required fields are valid.
    */
   bool valid_request(const json &request);
+
   /**
    * @brief Whether this build and configuration allow importer setup.
    * @return Whether USB setup is enabled.
    */
   bool enabled();
+
   /**
    * @brief Record an authenticated running stream.
    * @param id Stream incarnation.
@@ -140,11 +154,13 @@ namespace knightbus {
    * @param address Stream peer address.
    */
   void stream_started(uint32_t id, const std::string &certificate, const std::string &address);
+
   /**
    * @brief Cancel USB work as soon as its stream stops.
    * @param id Stream incarnation.
    */
   void stream_stopped(uint32_t id);
+
   /**
    * @brief Queue setup; callback receives an HTTP status and JSON response.
    * @param certificate Paired client certificate.
@@ -152,7 +168,8 @@ namespace knightbus {
    * @param request Identity exchange.
    * @param reply HTTP completion callback.
    */
-  void setup(const std::string &certificate, const std::string &address, json request, std::function<void(int, json)> reply);
+  void setup(const std::string &certificate, const std::string &address, json request, reply_t reply);
+
   /**
    * @brief Stop the importer worker before host shutdown.
    */
