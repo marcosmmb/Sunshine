@@ -3,6 +3,7 @@
  * @brief Stream lifecycle adapter for the KnightBus management SDK.
  */
 // standard includes
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -29,6 +30,10 @@
 #ifdef SUNSHINE_KNIGHTBUS
   // lib includes
   #include <knightbus.hpp>
+
+  // local includes
+  #include "platform/windows/knightbus.h"
+  #include "platform/windows/misc.h"
 #endif
 
 namespace knightbus {
@@ -56,19 +61,24 @@ namespace knightbus {
      */
     class sdk_t: public control_t {
       sdk::client client;  ///< Shared loader, connection and response ownership.
+      json previous_sessions;  ///< Last observed sessions, for reporting transitions only.
 
     public:
       /**
-       * @brief Run the importer inside Sunshine with a private per-user identity.
+       * @brief Choose one importer for the stream without elevating Sunshine.
        */
       sdk_t() {
-        const auto local = _wgetenv(L"LOCALAPPDATA");
-        if (!local || !std::filesystem::path(local).is_absolute()) {
-          throw std::runtime_error("Missing local application data directory");
+        const auto library = platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll";
+        const bool administrator = platf::IsUserAdmin(nullptr);
+        try {
+          open_importer(client, library, administrator, _wgetenv(L"LOCALAPPDATA"));
+        } catch (const sdk::error &error) {
+          if (!administrator) {
+            BOOST_LOG(warning) << "KnightBus USB requires the native service for standard-user Sunshine: " << error.what();
+          }
+          throw;
         }
-        const auto profile = std::filesystem::path(local) / "Sunshine";
-        std::filesystem::create_directories(profile);
-        client.open_embedded(platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll", profile / "KnightBus");
+        BOOST_LOG(info) << "KnightBus USB importer opened " << (administrator ? "in process" : "via the native service");
       }
 
       /**
@@ -78,7 +88,24 @@ namespace knightbus {
        * @return Decoded activity snapshot.
        */
       json call(const json &request, const std::function<bool()> &cancelled) override {
-        return json::parse(client.activity(request.dump(), timeout_ms, cancelled));
+        auto result = json::parse(client.activity(request.dump(), timeout_ms, cancelled));
+        // A successful poll can contain a failed attachment. Report transitions
+        // without logging identities or stopping other devices in the activity.
+        if (const auto sessions = result.find("sessions"); sessions != result.end() && *sessions != previous_sessions) {
+          for (const auto &session : *sessions) {
+            if (std::find(previous_sessions.begin(), previous_sessions.end(), session) != previous_sessions.end()) {
+              continue;
+            }
+            const auto &error = session.at("error");
+            if (!error.is_null()) {
+              BOOST_LOG(warning) << "KnightBus USB session " << session.at("state").get<std::string>() << ", SDK error " << error.get<int>();
+            } else if (session.at("state") == "active") {
+              BOOST_LOG(info) << "KnightBus USB device attached";
+            }
+          }
+          previous_sessions = *sessions;
+        }
+        return result;
       }
     };
 #endif

@@ -32,6 +32,10 @@
 #include "src/nvhttp.h"
 #include "src/platform/common.h"
 
+#ifdef SUNSHINE_KNIGHTBUS
+  #include "src/platform/windows/knightbus.h"
+#endif
+
 namespace {
   using namespace std::chrono_literals;
   using knightbus::json;
@@ -124,12 +128,49 @@ namespace {
 }  // namespace
 
 #ifdef SUNSHINE_KNIGHTBUS
+namespace {
+  /** @brief Record host selection without opening a pipe or claiming a controller. */
+  struct RecordingClient {
+    std::string endpoint;  ///< Selected service pipe.
+    std::filesystem::path state;  ///< Selected embedded identity.
+    bool fail_service = false;  ///< Simulate a missing service.
+
+    /** @brief Record the service request or report that it failed. */
+    void open(const std::filesystem::path &, const std::string &pipe) {
+      endpoint = pipe;
+      if (fail_service) {
+        throw std::runtime_error("service unavailable");
+      }
+    }
+
+    /** @brief Record an embedded host request. */
+    void open_embedded(const std::filesystem::path &, const std::filesystem::path &profile) {
+      state = profile;
+    }
+  };
+}  // namespace
+
+TEST(KnightBus, LimitedTokenUsesServiceEvenWithoutLocalProfile) {
+  RecordingClient client;
+  knightbus::open_importer(client, "knightbus.dll", false, nullptr);
+  EXPECT_EQ(client.endpoint, R"(\\.\pipe\knightbus-control)");
+  EXPECT_TRUE(client.state.empty());
+}
+
+TEST(KnightBus, MissingServiceNeverStartsUnprivilegedImporter) {
+  RecordingClient client;
+  client.fail_service = true;
+  const auto temp = std::filesystem::temp_directory_path();
+  EXPECT_THROW(knightbus::open_importer(client, "knightbus.dll", false, temp.c_str()), std::runtime_error);
+  EXPECT_TRUE(client.state.empty());
+}
+
 TEST(KnightBus, BundledImporterStartsIdleAndRetainsIdentity) {
   const auto library = platf::appdata().parent_path().parent_path() / "tools" / "knightbus" / "knightbus.dll";
   const auto state = std::filesystem::temp_directory_path() / ("sunshine-usb-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   knightbus::sdk::client client;
   const auto status = [&]() {
-    client.open_embedded(library, state);
+    knightbus::open_importer(client, library, true, state.c_str());
     const auto info = json::parse(client.call(R"({"kind":"control","value":["host-status"]})", std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count()));
     EXPECT_EQ(client.close(), KB_OK);
     return info.at("host").at("value");

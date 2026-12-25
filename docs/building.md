@@ -37,8 +37,9 @@ Windows x64 builds fetch a pinned KnightBus revision and build the SDK during
 CMake configuration. Install native Windows Git, Python 3.11 or later, rustup
 with the MSVC host toolchain and Visual Studio x64 C++ build tools. Put Windows
 Git before MSYS Git on PATH. Sunshine packages the runtime DLL and license
-notices in `tools/knightbus`. USB import runs inside Sunshine and requires
-the signed USB/IP UDE driver.
+notices in `tools/knightbus`. USB import requires the signed USB/IP UDE driver.
+The installed Sunshine service can use the embedded host. Standard-user
+builds connect to the KnightBus native service for controller access.
 
 Use `-DSUNSHINE_KNIGHTBUS=OFF` to build without USB import. For offline builds,
 pass `-DSUNSHINE_KNIGHTBUS_PACKAGE=<directory>` pointing to an extracted x64 SDK

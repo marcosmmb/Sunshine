@@ -109,7 +109,7 @@
   },
   "config": {
     "usb": "USB passthrough (KnightBus)",
-    "usb_desc": "Import devices approved by your client during a stream. Requires the signed USB/IP driver on Windows x64. USB status and errors appear in the Sunshine log.",
+    "usb_desc": "Import devices approved by your client during a stream. Requires the signed USB/IP driver on Windows x64. Running Sunshine as a desktop user also requires the KnightBus service. USB status and errors appear in the Sunshine log.",
     "adapter_name": "Adapter Name",
     "adapter_name_desc_linux_1": "Manually specify a GPU to use for capture.",
     "adapter_name_desc_linux_2": "to find all devices capable of VAAPI",
