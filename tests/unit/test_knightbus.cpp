@@ -17,11 +17,20 @@
 #include <utility>
 #include <vector>
 
+#ifdef SUNSHINE_KNIGHTBUS
+  // lib includes
+  // clang-format off
+  #include <winsock2.h>  // Before knightbus.hpp includes windows.h.
+  #include <knightbus.hpp>
+// clang-format on
+#endif
+
 // local includes
 #include "src/config.h"
 #include "src/crypto.h"
 #include "src/knightbus.h"
 #include "src/nvhttp.h"
+#include "src/platform/common.h"
 
 namespace {
   using namespace std::chrono_literals;
@@ -113,6 +122,26 @@ namespace {
     };
   };
 }  // namespace
+
+#ifdef SUNSHINE_KNIGHTBUS
+TEST(KnightBus, BundledImporterStartsIdleAndRetainsIdentity) {
+  const auto library = platf::appdata().parent_path().parent_path() / "tools" / "knightbus" / "knightbus.dll";
+  const auto state = std::filesystem::temp_directory_path() / ("sunshine-usb-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  knightbus::sdk::client client;
+  const auto status = [&]() {
+    client.open_embedded(library, state);
+    const auto info = json::parse(client.call(R"({"kind":"control","value":["host-status"]})", std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count()));
+    EXPECT_EQ(client.close(), KB_OK);
+    return info.at("host").at("value");
+  };
+  const auto first = status();
+  EXPECT_EQ(first.at("role"), "idle");
+  EXPECT_EQ(first.at("importer"), true);
+  const auto reopened = status();
+  EXPECT_EQ(first.at("fingerprint"), reopened.at("fingerprint"));
+  std::filesystem::remove_all(state);
+}
+#endif
 
 TEST(KnightBus, ImportRequiresBothSdkSupportAndUserConsent) {
   const bool original = config::usb.enabled;

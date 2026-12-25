@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -57,10 +59,16 @@ namespace knightbus {
 
     public:
       /**
-       * @brief Open the shared KnightBus service through Sunshine's private SDK library.
+       * @brief Run the importer inside Sunshine with a private per-user identity.
        */
       sdk_t() {
-        client.open(platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll", R"(\\.\pipe\knightbus-control)");
+        const auto local = _wgetenv(L"LOCALAPPDATA");
+        if (!local || !std::filesystem::path(local).is_absolute()) {
+          throw std::runtime_error("Missing local application data directory");
+        }
+        const auto profile = std::filesystem::path(local) / "Sunshine";
+        std::filesystem::create_directories(profile);
+        client.open_embedded(platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll", profile / "KnightBus");
       }
 
       /**

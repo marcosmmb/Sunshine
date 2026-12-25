@@ -204,19 +204,22 @@ jobs:
           # MSYSTEM is a built-in environment variable of MSYS2.
           # Do not use this environment variable name.
           MATRIX_MSYSTEM: ${{ matrix.msystem }}
+          NATIVE_PYTHON: ${{ steps.setup-python.outputs.python-path }}
           BRANCH: ${{ github.head_ref || github.ref_name }}
           BUILD_VERSION: ${{ inputs.release_version }}
           COMMIT: ${{ inputs.release_commit }}
         run: |
           # setup NodeJS PATH
           NODEJS_PATH=$(cygpath "$NODEJS_PATH")
-          export PATH="$PATH:$NODEJS_PATH"
+          # Rust's native Windows build scripts need Windows Git paths.
+          export PATH="/c/Program Files/Git/cmd:$(cygpath "$USERPROFILE")/.cargo/bin:$PATH:$NODEJS_PATH"
 
           mkdir -p build
           cmake \
             -B build \
             -G Ninja \
             -S . \
+            -DPython3_EXECUTABLE="$(cygpath -m "$NATIVE_PYTHON")" \
             -DBUILD_WERROR=ON \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DSUNSHINE_ASSETS_DIR=assets \

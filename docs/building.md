@@ -33,15 +33,16 @@ AppImages use the same system libraries at runtime; they do not bundle libva.
 
 #### KnightBus USB importer
 
-Windows x64 builds download the [KnightBus v0.2.0-rc.1 SDK](https://github.com/marcosmmb/knightbus/releases/tag/v0.2.0-rc.1)
-during CMake configuration. CMake verifies the pinned archive digest, uses the
-SDK headers and packages the private runtime DLL and license notices in
-`tools/knightbus`. The importer connects to `\\.\pipe\knightbus-control`. Install the
-compatible service and signed USB/IP driver separately on the host.
+Windows x64 builds fetch a pinned KnightBus revision and build the SDK during
+CMake configuration. Install native Windows Git, Python 3.11 or later, rustup
+with the MSVC host toolchain and Visual Studio x64 C++ build tools. Put Windows
+Git before MSYS Git on PATH. Sunshine packages the runtime DLL and license
+notices in `tools/knightbus`. USB import runs inside Sunshine and requires
+the signed USB/IP UDE driver.
 
-Use `-DSUNSHINE_KNIGHTBUS=OFF` to skip the download and build without USB
-import. For offline development, pass `-DSUNSHINE_KNIGHTBUS_PACKAGE=<directory>`
-pointing to an extracted Windows x64 SDK with its original manifest and checksums.
+Use `-DSUNSHINE_KNIGHTBUS=OFF` to build without USB import. For offline builds,
+pass `-DSUNSHINE_KNIGHTBUS_PACKAGE=<directory>` pointing to an extracted x64 SDK
+with `kb_embedded_host_open`, its original manifest and checksums.
 Other build targets skip the SDK.
 
 #### Prebuilt Web UI

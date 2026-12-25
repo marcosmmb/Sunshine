@@ -1,11 +1,11 @@
 # The importer is currently available only on Windows x64. Other targets can
-# build the stream lifecycle and its tests without downloading an SDK.
+# build the stream lifecycle and its tests without building an SDK.
 if(NOT WIN32 OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
     return()
 endif()
 
 option(SUNSHINE_KNIGHTBUS "Build and package the KnightBus USB importer" ON)
-set(SUNSHINE_KNIGHTBUS_PACKAGE "" CACHE PATH "Use an extracted Windows x64 KnightBus SDK instead of downloading it")
+set(SUNSHINE_KNIGHTBUS_PACKAGE "" CACHE PATH "Use an extracted Windows x64 KnightBus SDK instead of building it")
 if(NOT SUNSHINE_KNIGHTBUS)
     return()
 endif()
@@ -14,18 +14,32 @@ if(SUNSHINE_KNIGHTBUS_PACKAGE)
     set(knightbus_sdk_SOURCE_DIR "${SUNSHINE_KNIGHTBUS_PACKAGE}")
 else()
     include(FetchContent)
-    set(knightbus_version v0.2.0-rc.1)
-    FetchContent_Declare(knightbus_sdk
-        URL "https://github.com/marcosmmb/knightbus/releases/download/${knightbus_version}/knightbus-sdk-windows-x64.zip"
-        URL_HASH SHA256=36492e6c161cb630a80134401162ddde62ed18730e88c7cc9275603091388e24
-        TLS_VERIFY ON
-        # ZIP timestamps are UTC but may be interpreted as local times in the
-        # future, causing Ninja to regenerate forever for configure_file inputs.
-        DOWNLOAD_EXTRACT_TIMESTAMP FALSE)
-    FetchContent_MakeAvailable(knightbus_sdk)
+    # The released SDK predates in-process activities. Use the same pinned
+    # source for the runtime, headers and redistribution notices.
+    set(knightbus_revision 2436e7b378ed44127c6750aeec3c1c4a7fc5774d)
+    set(knightbus_sdk_SOURCE_DIR "${CMAKE_BINARY_DIR}/_deps/kb-${knightbus_revision}")
+    if(NOT EXISTS "${knightbus_sdk_SOURCE_DIR}/release.json")
+        FetchContent_Declare(knightbus_source
+            GIT_REPOSITORY https://github.com/marcosmmb/knightbus.git
+            GIT_TAG "${knightbus_revision}"
+            GIT_SUBMODULES "")
+        FetchContent_MakeAvailable(knightbus_source)
+        find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+        execute_process(
+            COMMAND "${Python3_EXECUTABLE}" tools/release.py --component sdk
+                --target-dir "${CMAKE_BINARY_DIR}/_deps/kb-target" --output "${knightbus_sdk_SOURCE_DIR}"
+            WORKING_DIRECTORY "${knightbus_source_SOURCE_DIR}"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
 endif()
 
 file(READ "${knightbus_sdk_SOURCE_DIR}/release.json" knightbus_manifest)
+if(NOT SUNSHINE_KNIGHTBUS_PACKAGE)
+    string(JSON knightbus_commit GET "${knightbus_manifest}" source_commit)
+    if(NOT knightbus_commit STREQUAL knightbus_revision)
+        message(FATAL_ERROR "Unexpected KnightBus SDK revision")
+    endif()
+endif()
 string(JSON knightbus_component GET "${knightbus_manifest}" component)
 string(JSON knightbus_target GET "${knightbus_manifest}" target)
 if(NOT knightbus_component STREQUAL "sdk" OR NOT knightbus_target STREQUAL "x86_64-pc-windows-msvc")
