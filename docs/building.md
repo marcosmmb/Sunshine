@@ -31,6 +31,21 @@ the system libva headers so its compatibility shims match the installed API. Bun
 are excluded from the build. The system provides libdrm, the GPU's VA-API driver, and libva's driver configuration.
 AppImages use the same system libraries at runtime; they do not bundle libva.
 
+#### KnightBus USB importer
+
+During configuration, Windows x64 builds download the
+[KnightBus v0.2.0-rc.2 SDK](https://github.com/marcosmmb/knightbus/releases/tag/v0.2.0-rc.2)
+and verify the archive against a pinned SHA-256 checksum.
+Sunshine packages the runtime DLL and license
+notices in `tools/knightbus`. USB import requires the signed USB/IP UDE driver.
+The installed Sunshine service can use the embedded host. Standard-user
+builds connect to the KnightBus native service for controller access.
+
+Use `-DSUNSHINE_KNIGHTBUS=OFF` to build without USB import. For offline builds,
+pass `-DSUNSHINE_KNIGHTBUS_PACKAGE=<directory>` pointing to an extracted x64 SDK
+with `kb_application_open`, its original manifest and checksums.
+Other build targets skip the SDK.
+
 #### Prebuilt Web UI
 
 Sunshine releases publish the platform-independent Web UI as the `@lizardbyte/sunshine` package to npm and GitHub

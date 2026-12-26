@@ -325,6 +325,43 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### usb
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Allow the paired client to share USB devices during a stream (Windows x64 only).
+            Sunshine bundles <code>tools/knightbus/knightbus.dll</code>.
+            Install the signed USB/IP UDE driver. The standard Windows Sunshine service
+            can run the importer in process. A copy running as a regular desktop user
+            needs the KnightBus native service on the default control pipe to attach devices.
+            Sunshine never requests elevation for USB forwarding.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            usb = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### usb_storage
+
+Accept explicit USB storage requests from a paired client. Disabled by default.
+Set `usb_storage = enabled` together with `usb = enabled` to allow these requests.
+The host acknowledges the request before the client unmounts the drive. This
+setting relies on the client declaring storage, so only pair trusted clients.
+Use Safely Remove Hardware in Windows and wait for successful ejection before
+leaving the stream. A disconnect during a write can corrupt the disk.
+
 ### gamepad_driver
 
 <table>

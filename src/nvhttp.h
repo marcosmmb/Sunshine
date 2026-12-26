@@ -110,6 +110,18 @@ namespace nvhttp {
   };
 
   /**
+   * @brief Maximum buffered HTTPS request size, including requests with chunked bodies.
+   */
+  constexpr std::size_t MAX_HTTPS_REQUEST_BYTES = 64 * 1024;
+
+  /**
+   * @brief Read the TLS peer certificate for this specific request, including on keep-alive connections.
+   * @param request Request being dispatched.
+   * @return Client certificate in PEM format, or empty if unavailable.
+   */
+  std::string client_certificate(const SimpleWeb::ServerBase<SunshineHTTPS>::Request &request);
+
+  /**
    * @brief Enumerates supported pAIR PHASE options.
    */
   enum class PAIR_PHASE {
@@ -356,6 +368,12 @@ namespace nvhttp {
    */
   bool set_client_enabled(std::string_view uuid, bool enabled);
   /**
+   * @brief Check current authorization for an exact paired-client identity.
+   * @param certificate PEM-encoded client certificate.
+   * @return Whether exactly one matching paired-client record is enabled.
+   */
+  bool is_client_authorized(std::string_view certificate);
+  /**
    * @brief Get cert by UUID.
    *
    * @param uuid Client UUID being looked up or removed.
@@ -398,12 +416,14 @@ namespace nvhttp {
      * @param certificate_file Path to the server certificate PEM file.
      * @param private_key_file Path to the matching private key PEM file.
      * @param handler_scope Receives the scope runner that prevents destruction during callbacks.
+     * @param request_certificate Require a TLS client certificate without checking the test pairing database.
      * @return HTTPS server ready for test endpoint configuration.
      */
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
       const std::string &certificate_file,
       const std::string &private_key_file,
-      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope
+      std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
+      bool request_certificate = false
     );
 
     /**

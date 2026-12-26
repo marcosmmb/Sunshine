@@ -115,6 +115,10 @@ watch(
 
 <template>
   <div id="input" class="config-page">
+    <template v-if="props.platform === 'windows'">
+      <Checkbox class="mb-3" id="usb" locale-prefix="config" v-model="config.usb" default="true" />
+      <Checkbox class="mb-3" id="usb_storage" locale-prefix="config" v-model="config.usb_storage" default="false" />
+    </template>
     <!-- Enable Gamepad Input -->
     <Checkbox class="mb-3"
               id="controller"

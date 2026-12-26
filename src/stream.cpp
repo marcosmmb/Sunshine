@@ -25,6 +25,7 @@
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
+#include "knightbus.h"
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
@@ -2285,6 +2286,7 @@ namespace stream {
         return;
       }
 
+      knightbus::stream_stopped(session.launch_session_id);
       session.shutdown_event->raise(true);
     }
 
@@ -2371,6 +2373,7 @@ namespace stream {
       session.audioThread = std::jthread {audioThread, &session};
       session.videoThread = std::jthread {videoThread, &session};
 
+      knightbus::stream_started(session.launch_session_id, session.client_cert, addr_string);
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
 
       // If this is the first session, invoke the platform callbacks

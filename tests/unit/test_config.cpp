@@ -428,3 +428,23 @@ INSTANTIATE_TEST_SUITE_P(
     StreamResolutionCapCase {100, 100, 10000, 2, true, 100, 2}
   )
 );
+
+TEST_F(ConfigPersistenceTest, ParsesOptionalUsbWithoutChangingInputPolicy) {
+  const auto original = config::usb;
+  const auto original_input = config::input;
+  auto restore = util::fail_guard([&] {
+    config::usb = original;
+    config::input = original_input;
+  });
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+  EXPECT_TRUE(config::usb_t {}.enabled);
+  config::apply_config_for_test("usb = disabled\n");
+  EXPECT_FALSE(config::usb.enabled);
+  EXPECT_EQ(config::input.controller, original_input.controller);
+  EXPECT_EQ(config::input.keyboard, original_input.keyboard);
+  EXPECT_EQ(config::input.mouse, original_input.mouse);
+  config::apply_config_for_test("usb = enabled\n");
+  EXPECT_TRUE(config::usb.enabled);
+}
