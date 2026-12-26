@@ -422,6 +422,7 @@ namespace config {
    */
   struct usb_t {
     bool enabled = true;  ///< Allow exporter-authorized USB during streams.
+    bool storage = false;  ///< Accept explicit storage requests from a paired client.
   };
 
   extern usb_t usb;  ///< Optional USB importer settings.

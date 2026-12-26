@@ -1924,6 +1924,7 @@ namespace config {
     bool_f(vars, "keyboard", input.keyboard);
     bool_f(vars, "controller", input.controller);
     bool_f(vars, "usb", usb.enabled);
+    bool_f(vars, "usb_storage", usb.storage);
 
     bool_f(vars, "always_send_scancodes", input.always_send_scancodes);
 

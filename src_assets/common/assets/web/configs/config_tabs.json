@@ -17,6 +17,7 @@
     "options": {
       "controller": "enabled",
       "usb": "enabled",
+      "usb_storage": "disabled",
       "gamepad_driver": "",
       "gamepad": "auto",
       "ds4_back_as_touchpad_click": "enabled",

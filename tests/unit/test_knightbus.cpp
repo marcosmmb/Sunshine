@@ -172,6 +172,18 @@ TEST(KnightBus, DisabledImporterRejectsSetupWithoutLoadingSdk) {
   EXPECT_EQ(status, 503);
 }
 
+TEST(KnightBus, StorageExtensionOnlyAcceptsAnExplicitTrueFlag) {
+  auto body = exchange();
+  for (const auto &invalid : {json(false), json(nullptr), json(1), json("true")}) {
+    body["storage"] = invalid;
+    EXPECT_FALSE(knightbus::valid_request(body));
+  }
+  body["storage"] = true;
+  EXPECT_TRUE(knightbus::valid_request(body));
+  body["extra"] = true;
+  EXPECT_FALSE(knightbus::valid_request(body));
+}
+
 TEST(KnightBus, SetupRequiresExactlyTheProtocolFields) {
   ASSERT_TRUE(knightbus::valid_request(exchange()));
   for (const auto field : {"version", "nonce", "exporter", "usb_port", "control_port"}) {
@@ -306,8 +318,32 @@ TEST_F(UsbWorkerTest, SetupUsesStreamEndpointsAndEchoesNonce) {
   EXPECT_EQ(body.at("version"), 1);
   EXPECT_EQ(body.at("nonce"), request.at("nonce"));
   EXPECT_EQ(body.at("importer"), sdk.identity);
+  EXPECT_FALSE(body.contains("storage"));
   EXPECT_EQ(sdk.target, ipv6);
   EXPECT_EQ(sdk.peer, request.at("exporter"));
+}
+
+TEST_F(UsbWorkerTest, StorageRequiresOptInAndAcknowledgesOnlyAnAuthorizedStream) {
+  auto request = exchange();
+  request["storage"] = true;
+  const bool saved = config::usb.storage;
+  config::usb.storage = false;
+  manager.stream_started(1, certificate, address);
+  EXPECT_EQ(submit(certificate, address, request).get(), 403);
+  EXPECT_EQ(opens, 0);
+  config::usb.storage = true;
+  EXPECT_EQ(submit("wrong-owner", address, request).get(), 409);
+  EXPECT_EQ(opens, 0);
+  auto result = std::make_shared<std::promise<json>>();
+  auto response = result->get_future();
+  manager.setup(certificate, address, request, [result](int status, json body) {
+    EXPECT_EQ(status, 200);
+    result->set_value(std::move(body));
+  });
+  config::usb.storage = saved;
+  ASSERT_EQ(response.wait_for(timeout), std::future_status::ready);
+  EXPECT_EQ(response.get().at("storage"), true);
+  manager.shutdown();
 }
 
 TEST_F(UsbWorkerTest, RejectsInvalidAddressesBeforeSdkCalls) {

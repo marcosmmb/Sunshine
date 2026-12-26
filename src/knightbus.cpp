@@ -29,7 +29,7 @@
 
 namespace knightbus {
   namespace {
-    constexpr std::size_t setup_fields = 5;  ///< Only version, nonce, exporter, usb_port and control_port are accepted.
+    constexpr std::size_t setup_fields = 5;  ///< Required version, nonce, exporter, usb_port and control_port fields.
     constexpr std::size_t identity_hex_bytes = 64;  ///< SHA-256 fingerprint/nonce text width.
     constexpr std::size_t max_certificate_bytes = 16 * 1024;  ///< Bounded public identity envelope.
 
@@ -48,7 +48,10 @@ namespace knightbus {
   bool valid_request(const json &request) {
     // The SDK verifies the certificate and fingerprint before enrollment.
     // Sunshine bounds the envelope and fixes both destinations to the stream peer.
-    if (!request.is_object() || request.size() != setup_fields) {
+    // The optional storage flag requires an explicit acknowledgement. A
+    // client must never unmount its disk based on an ordinary USB reply.
+    const bool storage = request.contains("storage");
+    if (!request.is_object() || request.size() != setup_fields + storage || (storage && request.at("storage") != true)) {
       return false;
     }
     try {
@@ -146,6 +149,9 @@ namespace knightbus {
               return false;
             }
             json response = {{"version", protocol_version}, {"nonce", body.at("nonce")}, {"importer", std::move(identity)}};
+            if (body.contains("storage")) {
+              response["storage"] = true;
+            }
             std::exchange(reply, {})(200, std::move(response));
             return true;
           };
@@ -268,6 +274,10 @@ namespace knightbus {
   void manager_t::setup(const std::string &certificate, const std::string &address, json request, reply_t reply) {
     if (!valid_request(request)) {
       reply(400, {{"error", "USB setup disabled or invalid"}});
+      return;
+    }
+    if (request.contains("storage") && !config::usb.storage) {
+      reply(403, {{"error", "USB storage requests are disabled"}});
       return;
     }
     boost::system::error_code error;

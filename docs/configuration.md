@@ -353,6 +353,15 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### usb_storage
+
+Accept explicit USB storage requests from a paired client. Disabled by default.
+Set `usb_storage = enabled` together with `usb = enabled` to allow these requests.
+The host acknowledges the request before the client unmounts the drive. This
+setting relies on the client declaring storage, so only pair trusted clients.
+Use Safely Remove Hardware in Windows and wait for successful ejection before
+leaving the stream. A disconnect during a write can corrupt the disk.
+
 ### gamepad_driver
 
 <table>
