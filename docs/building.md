@@ -43,7 +43,7 @@ builds connect to the KnightBus native service for controller access.
 
 Use `-DSUNSHINE_KNIGHTBUS=OFF` to build without USB import. For offline builds,
 pass `-DSUNSHINE_KNIGHTBUS_PACKAGE=<directory>` pointing to an extracted x64 SDK
-with `kb_embedded_host_open`, its original manifest and checksums.
+with `kb_application_open`, its original manifest and checksums.
 Other build targets skip the SDK.
 
 #### Prebuilt Web UI

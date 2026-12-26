@@ -3,12 +3,8 @@
  * @brief Stream lifecycle adapter for the KnightBus management SDK.
  */
 // standard includes
-#include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
-#include <cstdlib>
-#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -30,15 +26,10 @@
 #ifdef SUNSHINE_KNIGHTBUS
   // lib includes
   #include <knightbus.hpp>
-
-  // local includes
-  #include "platform/windows/knightbus.h"
-  #include "platform/windows/misc.h"
 #endif
 
 namespace knightbus {
   namespace {
-    constexpr auto poll_interval = std::chrono::seconds(2);  ///< Application-driven activity heartbeat.
     constexpr std::size_t setup_fields = 5;  ///< Only version, nonce, exporter, usb_port and control_port are accepted.
     constexpr std::size_t identity_hex_bytes = 64;  ///< SHA-256 fingerprint/nonce text width.
     constexpr std::size_t max_certificate_bytes = 16 * 1024;  ///< Bounded public identity envelope.
@@ -54,58 +45,33 @@ namespace knightbus {
     }
 
 #ifdef SUNSHINE_KNIGHTBUS
-    constexpr uint64_t timeout_ms = 2000;  ///< Per-operation SDK deadline, including pacing.
-
-    /**
-     * @brief Adapt application JSON to the shared KnightBus activity SDK.
-     */
+    /** @brief Adapt the paired streaming connection to a managed SDK session. */
     class sdk_t: public control_t {
-      sdk::client client;  ///< Shared loader, connection and response ownership.
-      json previous_sessions;  ///< Last observed sessions, for reporting transitions only.
+      sdk::session session;  ///< Releases the importer even after partial setup.
 
     public:
-      /**
-       * @brief Choose one importer for the stream without elevating Sunshine.
-       */
+      /** @brief Load the bundled runtime on the USB worker. */
       sdk_t() {
         const auto library = platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll";
-        const bool administrator = platf::IsUserAdmin(nullptr);
-        try {
-          open_importer(client, library, administrator, _wgetenv(L"LOCALAPPDATA"));
-        } catch (const sdk::error &error) {
-          if (!administrator) {
-            BOOST_LOG(warning) << "KnightBus USB requires the native service for standard-user Sunshine: " << error.what();
-          }
-          throw;
-        }
-        BOOST_LOG(info) << "KnightBus USB importer opened " << (administrator ? "in process" : "via the native service");
+        session.open(library, KB_IMPORT, "Sunshine");
       }
 
-      /**
-       * @brief Run a cancellable activity operation off streaming and HTTP threads.
-       * @param request Activity request.
-       * @param cancelled Stream cancellation predicate.
-       * @return Decoded activity snapshot.
-       */
-      json call(const json &request, const std::function<bool()> &cancelled) override {
-        auto result = json::parse(client.activity(request.dump(), timeout_ms, cancelled));
-        // A successful poll can contain a failed attachment. Report transitions
-        // without logging identities or stopping other devices in the activity.
-        if (const auto sessions = result.find("sessions"); sessions != result.end() && *sessions != previous_sessions) {
-          for (const auto &session : *sessions) {
-            if (std::find(previous_sessions.begin(), previous_sessions.end(), session) != previous_sessions.end()) {
-              continue;
-            }
-            const auto &error = session.at("error");
-            if (!error.is_null()) {
-              BOOST_LOG(warning) << "KnightBus USB session " << session.at("state").get<std::string>() << ", SDK error " << error.get<int>();
-            } else if (session.at("state") == "active") {
+      /** @inheritdoc */
+      json begin(const json &peer, const std::string &address, const std::function<bool()> &cancelled) override {
+        return json::parse(session.begin_import(peer.dump(), address, usb_port, control_port, cancelled));
+      }
+
+      /** @inheritdoc */
+      void run(const std::function<bool()> &cancelled) override {
+        session.run_import(cancelled, [](const std::string &status) {
+          for (const auto &device : json::parse(status)) {
+            if (!device.at("error").is_null()) {
+              BOOST_LOG(warning) << "KnightBus USB " << device.at("state").get<std::string>() << ", SDK error " << device.at("error").get<int>();
+            } else if (device.at("state") == "active") {
               BOOST_LOG(info) << "KnightBus USB device attached";
             }
           }
-          previous_sessions = *sessions;
-        }
-        return result;
+        });
       }
     };
 #endif
@@ -138,50 +104,28 @@ namespace knightbus {
       control(control),
       cancelled(std::move(cancelled)) {}
 
-  importer_t::~importer_t() {
-    try {
-      stop();
-    } catch (const std::exception &error) {
-      BOOST_LOG(warning) << "KnightBus USB release failed: " << error.what();
-    }
-  }
-
   json importer_t::begin(const json &request, const std::string &address) {
-    if (needs_stop || !valid_request(request)) {
+    if (started || !valid_request(request)) {
       throw std::invalid_argument("Invalid USB setup");
     }
     const auto ip = boost::asio::ip::make_address(address);
     if (ip.is_unspecified() || ip.is_multicast()) {
       throw std::invalid_argument("Invalid exporter address");
     }
-    const auto target = net::addr_to_url_escaped_string(ip) + ":";
-    const json command = {
-      {"operation", "begin_import"},
-      {"peer", request.at("exporter")},
-      {"usb", target + std::to_string(usb_port)},
-      {"control", target + std::to_string(control_port)}
-    };
-    needs_stop = true;
-    auto result = control.call(command, cancelled);
+    auto identity = control.begin(request.at("exporter"), address, cancelled);
+    started = true;
     return {
       {"version", protocol_version},
       {"nonce", request.at("nonce")},
-      {"importer", std::move(result.at("identity"))}
+      {"importer", std::move(identity)}
     };
   }
 
-  void importer_t::poll() {
-    if (needs_stop) {
-      control.call({{"operation", "poll"}}, cancelled);
+  void importer_t::run() {
+    if (!started) {
+      throw std::logic_error("Missing USB setup");
     }
-  }
-
-  void importer_t::stop() {
-    if (needs_stop) {
-      control.call({{"operation", "stop"}}, {});
-      needs_stop = false;
-      BOOST_LOG(info) << "KnightBus USB release requested";
-    }
+    control.run(cancelled);
   }
 
   namespace {
@@ -273,7 +217,7 @@ namespace knightbus {
     }
 
     /**
-     * @brief Establish one activity, publish its identity and drive SDK renewal until cancellation.
+     * @brief Bind a USB session to its stream and publish its identity before attachment.
      * @param request Exclusive worker request. No registry lock is held during SDK calls or replies.
      */
     void serve(request_t &request) {
@@ -298,13 +242,7 @@ namespace knightbus {
         return;
       }
 
-      while (!is_cancelled()) {
-        importer.poll();
-        std::unique_lock lock(mutex);
-        wake.wait_for(lock, poll_interval, [&] {
-          return !stream.alive.load();
-        });
-      }
+      importer.run();
     }
 
     /**
@@ -415,7 +353,6 @@ namespace knightbus {
     std::lock_guard lock(state->mutex);
     if (auto old = state->streams.find(id); old != state->streams.end()) {
       old->second->alive = false;
-      state->wake.notify_one();
     }
     state->streams[id] = std::move(stream);
   }
@@ -425,7 +362,6 @@ namespace knightbus {
     if (auto found = state->streams.find(id); found != state->streams.end()) {
       found->second->alive = false;
       state->streams.erase(found);
-      state->wake.notify_one();
     }
   }
 

@@ -14,6 +14,7 @@
 #include <semaphore>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -31,10 +32,6 @@
 #include "src/knightbus.h"
 #include "src/nvhttp.h"
 #include "src/platform/common.h"
-
-#ifdef SUNSHINE_KNIGHTBUS
-  #include "src/platform/windows/knightbus.h"
-#endif
 
 namespace {
   using namespace std::chrono_literals;
@@ -62,7 +59,9 @@ namespace {
    */
   struct FakeSdk {
     json identity = {{"certificate", "cafe"}, {"fingerprint", std::string(64, 'c')}};  ///< Local SDK identity.
-    json begin_command;  ///< Import endpoints and exporter.
+    json peer;  ///< Authenticated exporter.
+    std::string target;  ///< Numeric stream address.
+    bool wait_for_stop = false;  ///< Worker tests wait for cancellation.
     operations calls;  ///< Read only after shutdown or from the calling thread.
     std::string fail;  ///< Operation to fail after dispatch.
     bool saw_cancellation = false;  ///< Whether an SDK operation observed cancellation.
@@ -87,99 +86,63 @@ namespace {
       explicit Control(FakeSdk &sdk):
           sdk(sdk) {}
 
-      /**
-       * @brief Record the command and simulate the SDK's cancellation boundary.
-       * @param request Activity command.
-       * @param cancelled Application cancellation predicate.
-       * @return Local identity for the setup response.
-       */
-      json call(const json &request, const std::function<bool()> &cancelled) override {
-        const auto operation = request.at("operation").get<std::string>();
-        sdk.calls.push_back(operation);
-        if (operation == "begin_import") {
-          sdk.begin_command = request;
-          if (sdk.block_begin) {
-            sdk.entered.release();
-            EXPECT_TRUE(sdk.proceed.try_acquire_for(timeout));
-          }
-        } else if (operation == "poll" && sdk.during_poll) {
-          sdk.during_poll();
-        }
+      /** @brief Record cleanup on every exit, even if setup or notification failed. */
+      ~Control() override {
+        sdk.calls.push_back("stop");
+        sdk.released.release();
+      }
 
-        if (cancelled && cancelled()) {
+      /** @brief Simulate an SDK operation that checks stream ownership. */
+      void check(const std::function<bool()> &cancelled) {
+        if (cancelled()) {
           sdk.saw_cancellation = true;
           throw std::runtime_error("cancelled activity");
         }
-        if (operation == sdk.fail) {
+        if (sdk.calls.back() == sdk.fail) {
           throw std::runtime_error("activity failed");
         }
+      }
 
-        if (operation == "begin_import" && sdk.after_begin) {
-          sdk.after_begin();
-        } else if (operation == "poll") {
-          sdk.polled.release();
-        } else if (operation == "stop") {
-          sdk.released.release();
+      /** @inheritdoc */
+      json begin(const json &peer, const std::string &address, const std::function<bool()> &cancelled) override {
+        sdk.calls.push_back("begin_import");
+        sdk.peer = peer;
+        sdk.target = address;
+        if (sdk.block_begin) {
+          sdk.entered.release();
+          EXPECT_TRUE(sdk.proceed.try_acquire_for(timeout));
         }
-        return {{"identity", sdk.identity}};
+        check(cancelled);
+        if (sdk.after_begin) {
+          sdk.after_begin();
+        }
+        return sdk.identity;
+      }
+
+      /** @inheritdoc */
+      void run(const std::function<bool()> &cancelled) override {
+        sdk.calls.push_back("run");
+        if (sdk.during_poll) {
+          sdk.during_poll();
+        }
+        check(cancelled);
+        sdk.polled.release();
+        while (sdk.wait_for_stop && !cancelled()) {
+          std::this_thread::sleep_for(1ms);
+        }
       }
     };
   };
 }  // namespace
 
 #ifdef SUNSHINE_KNIGHTBUS
-namespace {
-  /** @brief Record host selection without opening a pipe or claiming a controller. */
-  struct RecordingClient {
-    std::string endpoint;  ///< Selected service pipe.
-    std::filesystem::path state;  ///< Selected embedded identity.
-    bool fail_service = false;  ///< Simulate a missing service.
-
-    /** @brief Record the service request or report that it failed. */
-    void open(const std::filesystem::path &, const std::string &pipe) {
-      endpoint = pipe;
-      if (fail_service) {
-        throw std::runtime_error("service unavailable");
-      }
-    }
-
-    /** @brief Record an embedded host request. */
-    void open_embedded(const std::filesystem::path &, const std::filesystem::path &profile) {
-      state = profile;
-    }
-  };
-}  // namespace
-
-TEST(KnightBus, LimitedTokenUsesServiceEvenWithoutLocalProfile) {
-  RecordingClient client;
-  knightbus::open_importer(client, "knightbus.dll", false, nullptr);
-  EXPECT_EQ(client.endpoint, R"(\\.\pipe\knightbus-control)");
-  EXPECT_TRUE(client.state.empty());
-}
-
-TEST(KnightBus, MissingServiceNeverStartsUnprivilegedImporter) {
-  RecordingClient client;
-  client.fail_service = true;
-  const auto temp = std::filesystem::temp_directory_path();
-  EXPECT_THROW(knightbus::open_importer(client, "knightbus.dll", false, temp.c_str()), std::runtime_error);
-  EXPECT_TRUE(client.state.empty());
-}
-
-TEST(KnightBus, BundledImporterStartsIdleAndRetainsIdentity) {
+TEST(KnightBus, BundledImporterRejectsUnauthenticatedIdentity) {
   const auto library = platf::appdata().parent_path().parent_path() / "tools" / "knightbus" / "knightbus.dll";
   const auto state = std::filesystem::temp_directory_path() / ("sunshine-usb-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-  knightbus::sdk::client client;
-  const auto status = [&]() {
-    knightbus::open_importer(client, library, true, state.c_str());
-    const auto info = json::parse(client.call(R"({"kind":"control","value":["host-status"]})", std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count()));
-    EXPECT_EQ(client.close(), KB_OK);
-    return info.at("host").at("value");
-  };
-  const auto first = status();
-  EXPECT_EQ(first.at("role"), "idle");
-  EXPECT_EQ(first.at("importer"), true);
-  const auto reopened = status();
-  EXPECT_EQ(first.at("fingerprint"), reopened.at("fingerprint"));
+  knightbus::sdk::session session;
+  session.open(library, KB_IMPORT, state, KB_EMBEDDED);
+  EXPECT_THROW(session.begin_import(exchange().at("exporter").dump(), address, knightbus::usb_port, knightbus::control_port, {}), knightbus::sdk::error);
+  EXPECT_EQ(session.close(), KB_OK);
   std::filesystem::remove_all(state);
 }
 #endif
@@ -273,21 +236,17 @@ TEST_F(ImporterTest, SetupUsesStreamEndpointsAndEchoesNonce) {
   EXPECT_EQ(response.at("version"), 1);
   EXPECT_EQ(response.at("nonce"), request.at("nonce"));
   EXPECT_EQ(response.at("importer"), sdk.identity);
-  EXPECT_EQ(sdk.begin_command.at("usb"), "[2001:db8::1]:3337");
-  EXPECT_EQ(sdk.begin_command.at("control"), "[2001:db8::1]:3338");
-  EXPECT_EQ(sdk.begin_command.at("peer"), request.at("exporter"));
+  EXPECT_EQ(sdk.target, "2001:db8::1");
+  EXPECT_EQ(sdk.peer, request.at("exporter"));
   EXPECT_THROW(importer.begin(request, address), std::invalid_argument);
   EXPECT_EQ(sdk.calls, operations {"begin_import"});
 }
 
-TEST_F(ImporterTest, OnlyAnOwnedActivityCanPollOrStop) {
-  importer.poll();
+TEST_F(ImporterTest, RequiresSetupBeforeRunning) {
+  EXPECT_THROW(importer.run(), std::logic_error);
   importer.begin(exchange(), address);
-  importer.poll();
-  importer.stop();
-  importer.stop();
-  importer.poll();
-  EXPECT_EQ(sdk.calls, (operations {"begin_import", "poll", "stop"}));
+  importer.run();
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "run"}));
 }
 
 TEST_F(ImporterTest, RejectsMalformedSetupBeforeSdkCalls) {
@@ -299,13 +258,12 @@ TEST_F(ImporterTest, RejectsMalformedSetupBeforeSdkCalls) {
   EXPECT_TRUE(sdk.calls.empty());
 }
 
-TEST_F(ImporterTest, CancellationInterruptsPollButAllowsRelease) {
+TEST_F(ImporterTest, CancellationInterruptsRun) {
   importer.begin(exchange(), address);
   cancelled = true;
-  EXPECT_THROW(importer.poll(), std::runtime_error);
+  EXPECT_THROW(importer.run(), std::runtime_error);
   EXPECT_TRUE(sdk.saw_cancellation);
-  importer.stop();
-  EXPECT_EQ(sdk.calls, (operations {"begin_import", "poll", "stop"}));
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "run"}));
 }
 
 namespace {
@@ -326,6 +284,7 @@ namespace {
     knightbus::manager_t manager {
       [this] {
         ++opens;
+        sdk.wait_for_stop = true;
         return available ? std::make_unique<FakeSdk::Control>(sdk) : nullptr;
       },
       [this](const auto &owner) {
@@ -396,7 +355,7 @@ TEST_F(UsbWorkerTest, RejectsUnownedAndAmbiguousStreamsBeforeOpeningSdk) {
   EXPECT_EQ(opens, 0);
 }
 
-TEST_F(UsbWorkerTest, ReleasesResponseBeforePollingAndActivityOnStreamStop) {
+TEST_F(UsbWorkerTest, ReleasesResponseBeforeRunAndActivityOnStreamStop) {
   manager.stream_started(1, certificate, address);
   manager.stream_started(2, "other", "192.0.2.2");
   ASSERT_EQ(setup(), 200);
@@ -457,8 +416,8 @@ TEST_F(UsbWorkerTest, DisconnectedClientReleasesActivityWithoutASecondReply) {
   EXPECT_EQ(sdk.calls, (operations {"begin_import", "stop"}));
 }
 
-TEST_F(UsbWorkerTest, FailedReleaseDoesNotAbortShutdown) {
-  sdk.fail = "stop";
+TEST_F(UsbWorkerTest, FailedRunStillCleansUp) {
+  sdk.fail = "run";
   manager.stream_started(1, certificate, address);
   ASSERT_EQ(setup(), 200);
   manager.shutdown();
@@ -469,14 +428,14 @@ TEST_F(UsbWorkerTest, MappedStreamMatchesIpv4Request) {
   manager.stream_started(1, certificate, "::ffff:192.0.2.1");
   ASSERT_EQ(setup(), 200);
   manager.shutdown();
-  EXPECT_EQ(sdk.begin_command.at("usb"), "192.0.2.1:3337");
+  EXPECT_EQ(sdk.target, "192.0.2.1");
 }
 
 TEST_F(UsbWorkerTest, MappedRequestMatchesIpv4Stream) {
   manager.stream_started(1, certificate, address);
   ASSERT_EQ(setup("::ffff:192.0.2.1"), 200);
   manager.shutdown();
-  EXPECT_EQ(sdk.begin_command.at("usb"), "192.0.2.1:3337");
+  EXPECT_EQ(sdk.target, "192.0.2.1");
 }
 
 TEST_F(UsbWorkerTest, ShutdownWaitsForPendingSetupAndReleasesItsResponse) {
@@ -581,12 +540,12 @@ TEST_P(UsbRevocationTest, RevocationAfterSdkSetupPreventsSuccessReply) {
   EXPECT_EQ(sdk.calls, (operations {"begin_import", "stop"}));
 }
 
-TEST_P(UsbRevocationTest, RevocationBetweenPollsReleasesActivityBeforeNextPoll) {
+TEST_P(UsbRevocationTest, RevocationDuringRunReleasesSession) {
   ASSERT_EQ(setup(), 200);
   ASSERT_TRUE(sdk.polled.try_acquire_for(timeout));
   revoke();
   ASSERT_TRUE(sdk.released.try_acquire_for(timeout));
-  EXPECT_EQ(sdk.calls, (operations {"begin_import", "poll", "stop"}));
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "run", "stop"}));
 }
 
 TEST_P(UsbRevocationTest, RevocationCancelsAnInFlightSdkOperation) {
@@ -596,7 +555,7 @@ TEST_P(UsbRevocationTest, RevocationCancelsAnInFlightSdkOperation) {
   ASSERT_EQ(setup(), 200);
   ASSERT_TRUE(sdk.released.try_acquire_for(timeout));
   EXPECT_TRUE(sdk.saw_cancellation);
-  EXPECT_EQ(sdk.calls, (operations {"begin_import", "poll", "stop"}));
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "run", "stop"}));
 }
 
 INSTANTIATE_TEST_SUITE_P(

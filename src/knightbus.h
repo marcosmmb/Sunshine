@@ -14,7 +14,7 @@
 #include <nlohmann/json.hpp>
 
 namespace knightbus {
-  using json = nlohmann::json;  ///< SDK management JSON.
+  using json = nlohmann::json;  ///< Application identity exchange.
   using reply_t = std::function<void(int, json)>;  ///< Complete a setup request once and release its response.
   constexpr int protocol_version = 1;  ///< Client identity exchange version.
   constexpr uint16_t usb_port = 3337;  ///< Exporter USB transport port.
@@ -31,12 +31,19 @@ namespace knightbus {
     virtual ~control_t() = default;
 
     /**
-     * @brief Execute a bounded SDK request.
-     * @param request Management request.
-     * @param cancelled Stream cancellation predicate, sampled between SDK operations.
-     * @return Decoded reply.
+     * @brief Reserve the importer for the authenticated exporter.
+     * @param peer Public identity supplied by the paired client.
+     * @param address Numeric stream address.
+     * @param cancelled Stream cancellation and authorization check.
+     * @return Local public identity.
      */
-    virtual json call(const json &request, const std::function<bool()> &cancelled = {}) = 0;
+    virtual json begin(const json &peer, const std::string &address, const std::function<bool()> &cancelled) = 0;
+
+    /**
+     * @brief Forward devices until the stream ends or loses authorization.
+     * @param cancelled Stream cancellation and authorization check.
+     */
+    virtual void run(const std::function<bool()> &cancelled) = 0;
   };
 
   /**
@@ -54,11 +61,6 @@ namespace knightbus {
     importer_t &operator=(const importer_t &) = delete;  ///< Ownership cannot be reassigned.
 
     /**
-     * @brief Release even a partially established activity before the SDK handle closes.
-     */
-    ~importer_t();
-
-    /**
      * @brief Enroll the exporter and reserve an idle importer.
      * @param request Paired identity exchange.
      * @param address Authenticated stream address.
@@ -67,19 +69,14 @@ namespace knightbus {
     json begin(const json &request, const std::string &address);
 
     /**
-     * @brief Renew ownership and reconcile exporter-approved devices.
+     * @brief Hand the active stream to the SDK after sending the reply.
      */
-    void poll();
-
-    /**
-     * @brief Release this activity without touching standalone imports.
-     */
-    void stop();
+    void run();
 
   private:
     control_t &control;  ///< Serialized SDK activity connection.
     std::function<bool()> cancelled;  ///< Application liveness signal.
-    bool needs_stop = false;  ///< A failed begin may still have reserved the importer.
+    bool started = false;  ///< A connection can serve only one exchange.
   };
 
   /**

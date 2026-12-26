@@ -16,13 +16,6 @@
 
 namespace platf {
   /**
-   * @brief Check enabled Administrators membership for a Windows token.
-   * @param user_token Impersonation token or nullptr for the effective caller.
-   * @return True if the token has administrative access.
-   */
-  bool IsUserAdmin(HANDLE user_token);
-
-  /**
    * @brief Write status details to the log.
    *
    * @param prefix Text prefix used when formatting the message.

@@ -14,9 +14,9 @@ if(SUNSHINE_KNIGHTBUS_PACKAGE)
     set(knightbus_sdk_SOURCE_DIR "${SUNSHINE_KNIGHTBUS_PACKAGE}")
 else()
     include(FetchContent)
-    # The released SDK predates in-process activities. Use the same pinned
+    # The released SDK predates managed sessions. Use the same pinned
     # source for the runtime, headers and redistribution notices.
-    set(knightbus_revision 2436e7b378ed44127c6750aeec3c1c4a7fc5774d)
+    set(knightbus_revision b21960ab06dd43dab94281fc1746cfcfdcd029ce)
     set(knightbus_sdk_SOURCE_DIR "${CMAKE_BINARY_DIR}/_deps/kb-${knightbus_revision}")
     if(NOT EXISTS "${knightbus_sdk_SOURCE_DIR}/release.json")
         FetchContent_Declare(knightbus_source
