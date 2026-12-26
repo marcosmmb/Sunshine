@@ -325,6 +325,34 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### usb
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Allow the paired client to share USB devices during a stream (Windows x64 only).
+            Sunshine bundles <code>tools/knightbus/knightbus.dll</code>.
+            Install the signed USB/IP UDE driver. The standard Windows Sunshine service
+            can run the importer in process. A copy running as a regular desktop user
+            needs the KnightBus native service on the default control pipe to attach devices.
+            Sunshine never requests elevation for USB forwarding.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            usb = enabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### gamepad_driver
 
 <table>

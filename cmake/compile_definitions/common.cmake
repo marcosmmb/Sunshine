@@ -67,6 +67,9 @@ elseif(UNIX)
     endif()
 endif()
 
+# Optional Windows USB importer
+include(${CMAKE_MODULE_PATH}/dependencies/knightbus.cmake)
+
 # libvirtualhid
 CPMGetPackage(libvirtualhid)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES libvirtualhid::libvirtualhid)
@@ -161,6 +164,9 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/main.h"
         "${CMAKE_SOURCE_DIR}/src/crypto.cpp"
         "${CMAKE_SOURCE_DIR}/src/crypto.h"
+        "${CMAKE_SOURCE_DIR}/src/knightbus.cpp"
+        "${CMAKE_SOURCE_DIR}/src/knightbus.h"
+        "${CMAKE_SOURCE_DIR}/src/knightbus_http.h"
         "${CMAKE_SOURCE_DIR}/src/nvhttp.cpp"
         "${CMAKE_SOURCE_DIR}/src/nvhttp.h"
         "${CMAKE_SOURCE_DIR}/src/httpcommon.cpp"

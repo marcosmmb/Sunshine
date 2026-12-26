@@ -16,6 +16,7 @@
     "nameKey": "config.category_input",
     "options": {
       "controller": "enabled",
+      "usb": "enabled",
       "gamepad_driver": "",
       "gamepad": "auto",
       "ds4_back_as_touchpad_click": "enabled",

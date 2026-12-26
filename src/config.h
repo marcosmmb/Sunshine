@@ -416,6 +416,15 @@ namespace config {
   extern audio_t audio;
   extern stream_t stream;
   extern nvhttp_t nvhttp;
+
+  /**
+   * @brief Optional KnightBus importer configuration.
+   */
+  struct usb_t {
+    bool enabled = true;  ///< Allow exporter-authorized USB during streams.
+  };
+
+  extern usb_t usb;  ///< Optional USB importer settings.
   extern input_t input;
   extern sunshine_t sunshine;
 

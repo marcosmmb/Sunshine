@@ -838,6 +838,8 @@ namespace config {
     {},  // external_ip
   };
 
+  usb_t usb;  ///< USB importer configuration.
+
   /**
    * @brief Default input configuration values used before file and CLI overrides.
    */
@@ -1921,6 +1923,7 @@ namespace config {
     bool_f(vars, "mouse", input.mouse);
     bool_f(vars, "keyboard", input.keyboard);
     bool_f(vars, "controller", input.controller);
+    bool_f(vars, "usb", usb.enabled);
 
     bool_f(vars, "always_send_scancodes", input.always_send_scancodes);
 
