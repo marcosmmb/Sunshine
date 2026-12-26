@@ -4,12 +4,11 @@
  */
 // standard includes
 #include <atomic>
-#include <condition_variable>
+#include <chrono>
+#include <future>
 #include <map>
 #include <mutex>
-#include <optional>
-#include <stdexcept>
-#include <thread>
+#include <system_error>
 #include <utility>
 
 // lib includes
@@ -44,37 +43,6 @@ namespace knightbus {
              value.find_first_not_of("0123456789abcdef") == std::string::npos;
     }
 
-#ifdef SUNSHINE_KNIGHTBUS
-    /** @brief Adapt the paired streaming connection to a managed SDK session. */
-    class sdk_t: public control_t {
-      sdk::session session;  ///< Releases the importer even after partial setup.
-
-    public:
-      /** @brief Load the bundled runtime on the USB worker. */
-      sdk_t() {
-        const auto library = platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll";
-        session.open(library, KB_IMPORT, "Sunshine");
-      }
-
-      /** @inheritdoc */
-      json begin(const json &peer, const std::string &address, const std::function<bool()> &cancelled) override {
-        return json::parse(session.begin_import(peer.dump(), address, usb_port, control_port, cancelled));
-      }
-
-      /** @inheritdoc */
-      void run(const std::function<bool()> &cancelled) override {
-        session.run_import(cancelled, [](const std::string &status) {
-          for (const auto &device : json::parse(status)) {
-            if (!device.at("error").is_null()) {
-              BOOST_LOG(warning) << "KnightBus USB " << device.at("state").get<std::string>() << ", SDK error " << device.at("error").get<int>();
-            } else if (device.at("state") == "active") {
-              BOOST_LOG(info) << "KnightBus USB device attached";
-            }
-          }
-        });
-      }
-    };
-#endif
   }  // namespace
 
   bool valid_request(const json &request) {
@@ -100,34 +68,6 @@ namespace knightbus {
     }
   }
 
-  importer_t::importer_t(control_t &control, std::function<bool()> cancelled):
-      control(control),
-      cancelled(std::move(cancelled)) {}
-
-  json importer_t::begin(const json &request, const std::string &address) {
-    if (started || !valid_request(request)) {
-      throw std::invalid_argument("Invalid USB setup");
-    }
-    const auto ip = boost::asio::ip::make_address(address);
-    if (ip.is_unspecified() || ip.is_multicast()) {
-      throw std::invalid_argument("Invalid exporter address");
-    }
-    auto identity = control.begin(request.at("exporter"), address, cancelled);
-    started = true;
-    return {
-      {"version", protocol_version},
-      {"nonce", request.at("nonce")},
-      {"importer", std::move(identity)}
-    };
-  }
-
-  void importer_t::run() {
-    if (!started) {
-      throw std::logic_error("Missing USB setup");
-    }
-    control.run(cancelled);
-  }
-
   namespace {
     /**
      * @brief A running stream and its cancellation signal.
@@ -138,46 +78,18 @@ namespace knightbus {
       std::atomic_bool alive = true;  ///< Cleared without waiting for SDK calls.
     };
 
-    /**
-     * @brief One bounded setup request.
-     */
-    struct request_t {
-      std::shared_ptr<stream_t> stream;  ///< Exact stream incarnation.
-      json body;  ///< Public identity exchange.
-      reply_t reply;  ///< HTTP completion.
-
-      /**
-       * @brief Release the HTTP response immediately, even if the callback throws.
-       * @param status HTTP status.
-       * @param response Setup result or public error.
-       * @return Whether the callback accepted the response.
-       */
-      bool complete(int status, json response) {
-        auto send = std::exchange(reply, {});
-        try {
-          send(status, std::move(response));
-          return true;
-        } catch (const std::exception &error) {
-          BOOST_LOG(warning) << "KnightBus reply failed: " << error.what();
-          return false;
-        }
-      }
-    };
-
   }  // namespace
 
   /**
    * @brief Serialize SDK calls independently of streaming and HTTP.
    */
   struct manager_t::impl {
-    factory_t factory;  ///< Creates the worker-owned SDK connection.
+    serve_t serve;  ///< Import on the worker for one authorized stream.
     authorize_t authorize;  ///< Rechecks the owner's current pairing authorization.
     std::mutex mutex;  ///< Protects the stream registry and worker reservation.
-    std::condition_variable wake;  ///< Setup, stop and periodic work.
     std::map<uint32_t, std::shared_ptr<stream_t>> streams;  ///< Running streams.
-    std::optional<request_t> current;  ///< Reserved from admission through SDK cleanup. Only the worker consumes it.
     bool stopped = false;  ///< Host shutdown requested.
-    std::thread thread;  ///< Optional lazy worker.
+    std::future<void> task;  ///< Reserved until all USB resources are released.
 
     /**
      * @brief Join the worker before destroying its registry.
@@ -190,16 +102,17 @@ namespace knightbus {
      * @brief Signal cancellation and join outside the registry lock.
      */
     void stop() {
+      std::future<void> pending;
       {
         std::lock_guard lock(mutex);
         stopped = true;
         for (auto &[id, stream] : streams) {
           stream->alive = false;
         }
+        pending = std::move(task);
       }
-      wake.notify_all();
-      if (thread.joinable()) {
-        thread.join();
+      if (pending.valid()) {
+        pending.wait();
       }
     }
 
@@ -217,58 +130,32 @@ namespace knightbus {
     }
 
     /**
-     * @brief Bind a USB session to its stream and publish its identity before attachment.
-     * @param request Exclusive worker request. No registry lock is held during SDK calls or replies.
+     * @brief Publish an identity only while the same stream remains authorized.
+     * @param stream Original stream incarnation.
+     * @param body Validated exchange from its paired client.
+     * @param reply One-shot HTTP completion, released before attachment.
      */
-    void serve(request_t &request) {
-      auto &stream = *request.stream;
-      auto is_cancelled = [&] {
-        return cancelled(stream);
+    void run(std::shared_ptr<stream_t> stream, json body, reply_t reply) {
+      const auto revoked = [&] {
+        return cancelled(*stream);
       };
-      if (is_cancelled()) {
-        throw std::runtime_error("USB stream ended or authorization revoked");
-      }
-      auto sdk = factory();
-      if (!sdk) {
-        throw std::runtime_error("KnightBus SDK unavailable");
-      }
-
-      importer_t importer(*sdk, is_cancelled);
-      auto response = importer.begin(request.body, stream.address);
-      if (is_cancelled()) {
-        throw std::runtime_error("USB stream ended or authorization revoked");
-      }
-      if (!request.complete(200, std::move(response))) {
-        return;
-      }
-
-      importer.run();
-    }
-
-    /**
-     * @brief Process one request at a time, draining a queued reply even on shutdown.
-     */
-    void run() {
-      std::unique_lock lock(mutex);
-      for (;;) {
-        wake.wait(lock, [&] {
-          return stopped || current;
-        });
-        if (!current) {
-          return;
+      try {
+        if (serve && !revoked()) {
+          const auto ready = [&](json identity) {
+            if (revoked() || !reply) {
+              return false;
+            }
+            json response = {{"version", protocol_version}, {"nonce", body.at("nonce")}, {"importer", std::move(identity)}};
+            std::exchange(reply, {})(200, std::move(response));
+            return true;
+          };
+          serve(body.at("exporter"), stream->address, ready, revoked);
         }
-
-        lock.unlock();
-        try {
-          serve(*current);
-        } catch (const std::exception &error) {
-          BOOST_LOG(warning) << "KnightBus: " << error.what();
-          if (current->reply) {
-            current->complete(503, {{"error", "USB importer unavailable; see Sunshine logs"}});
-          }
-        }
-        lock.lock();
-        current.reset();
+      } catch (const std::exception &error) {
+        BOOST_LOG(warning) << "KnightBus: " << error.what();
+      }
+      if (reply) {
+        reply(503, {{"error", "USB importer unavailable; see Sunshine logs"}});
       }
     }
 
@@ -292,28 +179,41 @@ namespace knightbus {
         }
         owner = stream;
       }
-      if (!owner || stopped || current) {
+      if (!owner || stopped || (task.valid() && task.wait_for(std::chrono::seconds::zero()) != std::future_status::ready)) {
         return "No eligible USB streaming session";
       }
-      if (!thread.joinable()) {
-        thread = std::thread(&impl::run, this);
+      // Keep the HTTP callback available if the OS cannot start a worker.
+      try {
+        task = std::async(std::launch::async, &impl::run, this, std::move(owner), std::move(body), reply);
+      } catch (const std::system_error &) {
+        return "USB worker unavailable";
       }
-      current.emplace(std::move(owner), std::move(body), std::move(reply));
-      wake.notify_one();
       return nullptr;
     }
   };
 
   namespace {
-    /**
-     * @brief Open the production SDK on the importer thread.
-     * @return An activity connection, or null on unsupported builds.
-     */
-    std::unique_ptr<control_t> open_sdk() {
+    /** @brief Build the import operation only on supported hosts. */
+    manager_t::serve_t importer() {
 #ifdef SUNSHINE_KNIGHTBUS
-      return std::make_unique<sdk_t>();
+      return [](const json &peer, const std::string &address, const manager_t::ready_t &ready, const manager_t::cancelled_t &cancelled) {
+        sdk::session session;
+        const auto library = platf::appdata().parent_path() / "tools" / "knightbus" / "knightbus.dll";
+        session.open(library, KB_IMPORT, "Sunshine");
+        const auto publish = [&](const std::string &identity) {
+          return ready(json::parse(identity));
+        };
+        const auto report = [](KbStatus status) {
+          if (status == KB_OK) {
+            BOOST_LOG(info) << "KnightBus USB device attached";
+          } else {
+            BOOST_LOG(warning) << "KnightBus USB device error " << status;
+          }
+        };
+        session.serve(peer.dump(), address, usb_port, control_port, publish, cancelled, report);
+      };
 #else
-      return nullptr;
+      return {};
 #endif
     }
 
@@ -322,14 +222,14 @@ namespace knightbus {
      * @return Process importer.
      */
     manager_t &worker() {
-      static manager_t value(open_sdk, nvhttp::is_client_authorized);
+      static manager_t value(importer(), nvhttp::is_client_authorized);
       return value;
     }
   }  // namespace
 
-  manager_t::manager_t(factory_t factory, authorize_t authorize):
+  manager_t::manager_t(serve_t serve, authorize_t authorize):
       state(std::make_unique<impl>()) {
-    state->factory = std::move(factory);
+    state->serve = std::move(serve);
     state->authorize = std::move(authorize);
   }
 
@@ -370,7 +270,13 @@ namespace knightbus {
       reply(400, {{"error", "USB setup disabled or invalid"}});
       return;
     }
-    const auto normalized_address = net::addr_to_normalized_string(boost::asio::ip::make_address(address));
+    boost::system::error_code error;
+    const auto ip = boost::asio::ip::make_address(address, error);
+    if (error || ip.is_unspecified() || ip.is_multicast()) {
+      reply(400, {{"error", "Invalid USB peer address"}});
+      return;
+    }
+    const auto normalized_address = net::addr_to_normalized_string(ip);
     if (const auto conflict = state->enqueue(certificate, normalized_address, request, reply)) {
       reply(409, {{"error", conflict}});
     }

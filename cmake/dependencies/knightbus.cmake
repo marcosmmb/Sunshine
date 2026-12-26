@@ -16,7 +16,7 @@ else()
     include(FetchContent)
     # The released SDK predates managed sessions. Use the same pinned
     # source for the runtime, headers and redistribution notices.
-    set(knightbus_revision b21960ab06dd43dab94281fc1746cfcfdcd029ce)
+    set(knightbus_revision 073e881ea09a1aeea581e4a80e40f93f7785f20b)
     set(knightbus_sdk_SOURCE_DIR "${CMAKE_BINARY_DIR}/_deps/kb-${knightbus_revision}")
     if(NOT EXISTS "${knightbus_sdk_SOURCE_DIR}/release.json")
         FetchContent_Declare(knightbus_source

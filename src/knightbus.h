@@ -21,77 +21,20 @@ namespace knightbus {
   constexpr uint16_t control_port = 3338;  ///< Exporter management port.
 
   /**
-   * @brief Injectable management interface; never carries USB transfers.
-   */
-  class control_t {
-  public:
-    /**
-     * @brief Release the control connection.
-     */
-    virtual ~control_t() = default;
-
-    /**
-     * @brief Reserve the importer for the authenticated exporter.
-     * @param peer Public identity supplied by the paired client.
-     * @param address Numeric stream address.
-     * @param cancelled Stream cancellation and authorization check.
-     * @return Local public identity.
-     */
-    virtual json begin(const json &peer, const std::string &address, const std::function<bool()> &cancelled) = 0;
-
-    /**
-     * @brief Forward devices until the stream ends or loses authorization.
-     * @param cancelled Stream cancellation and authorization check.
-     */
-    virtual void run(const std::function<bool()> &cancelled) = 0;
-  };
-
-  /**
-   * @brief Own one stream's importer selection.
-   */
-  class importer_t {
-  public:
-    /**
-     * @brief Bind an activity connection and its application cancellation signal.
-     * @param control Serialized SDK connection.
-     * @param cancelled Stream cancellation predicate.
-     */
-    explicit importer_t(control_t &control, std::function<bool()> cancelled = {});
-    importer_t(const importer_t &) = delete;  ///< An activity has a single owner.
-    importer_t &operator=(const importer_t &) = delete;  ///< Ownership cannot be reassigned.
-
-    /**
-     * @brief Enroll the exporter and reserve an idle importer.
-     * @param request Paired identity exchange.
-     * @param address Authenticated stream address.
-     * @return Nonce and importer identity.
-     */
-    json begin(const json &request, const std::string &address);
-
-    /**
-     * @brief Hand the active stream to the SDK after sending the reply.
-     */
-    void run();
-
-  private:
-    control_t &control;  ///< Serialized SDK activity connection.
-    std::function<bool()> cancelled;  ///< Application liveness signal.
-    bool started = false;  ///< A connection can serve only one exchange.
-  };
-
-  /**
    * @brief Serialize importer work independently of streaming threads.
    */
   class manager_t {
   public:
-    using factory_t = std::function<std::unique_ptr<control_t>()>;  ///< Worker-owned connection factory.
+    using ready_t = std::function<bool(json)>;  ///< Send the local identity once before attachment.
+    using cancelled_t = std::function<bool()>;  ///< Check current stream ownership.
+    using serve_t = std::function<void(const json &, const std::string &, const ready_t &, const cancelled_t &)>;  ///< Synchronous SDK operation.
     using authorize_t = std::function<bool(const std::string &)>;  ///< Current paired-client authorization.
     /**
      * @brief Construct a lazy importer worker.
-     * @param factory Worker-owned SDK connection factory.
+     * @param serve Forward a paired stream until cancellation.
      * @param authorize Check whether the stream owner's certificate remains authorized.
      */
-    manager_t(factory_t factory, authorize_t authorize);
+    manager_t(serve_t serve, authorize_t authorize);
 
     /**
      * @brief Stop the worker and release its resources.

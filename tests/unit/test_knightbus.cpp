@@ -61,7 +61,6 @@ namespace {
     json identity = {{"certificate", "cafe"}, {"fingerprint", std::string(64, 'c')}};  ///< Local SDK identity.
     json peer;  ///< Authenticated exporter.
     std::string target;  ///< Numeric stream address.
-    bool wait_for_stop = false;  ///< Worker tests wait for cancellation.
     operations calls;  ///< Read only after shutdown or from the calling thread.
     std::string fail;  ///< Operation to fail after dispatch.
     bool saw_cancellation = false;  ///< Whether an SDK operation observed cancellation.
@@ -76,7 +75,7 @@ namespace {
     /**
      * @brief Give the importer its own handle to the test's scripted SDK.
      */
-    struct Control: knightbus::control_t {
+    struct Control {
       FakeSdk &sdk;  ///< State owned by the test.
 
       /**
@@ -87,7 +86,7 @@ namespace {
           sdk(sdk) {}
 
       /** @brief Record cleanup on every exit, even if setup or notification failed. */
-      ~Control() override {
+      ~Control() {
         sdk.calls.push_back("stop");
         sdk.released.release();
       }
@@ -103,8 +102,8 @@ namespace {
         }
       }
 
-      /** @inheritdoc */
-      json begin(const json &peer, const std::string &address, const std::function<bool()> &cancelled) override {
+      /** @brief Reserve the importer and simulate cancellation during setup. */
+      json begin(const json &peer, const std::string &address, const std::function<bool()> &cancelled) {
         sdk.calls.push_back("begin_import");
         sdk.peer = peer;
         sdk.target = address;
@@ -119,15 +118,15 @@ namespace {
         return sdk.identity;
       }
 
-      /** @inheritdoc */
-      void run(const std::function<bool()> &cancelled) override {
+      /** @brief Model the blocking SDK call after a successful exchange. */
+      void run(const std::function<bool()> &cancelled) {
         sdk.calls.push_back("run");
         if (sdk.during_poll) {
           sdk.during_poll();
         }
         check(cancelled);
         sdk.polled.release();
-        while (sdk.wait_for_stop && !cancelled()) {
+        while (!cancelled()) {
           std::this_thread::sleep_for(1ms);
         }
       }
@@ -218,56 +217,6 @@ TEST(KnightBus, CertificateRequiresBoundedWholeBytes) {
 
 namespace {
   /**
-   * @brief Run importer commands synchronously against a recording handle.
-   */
-  struct ImporterTest: BaseTest {
-    FakeSdk sdk;  ///< Recorded activity.
-    FakeSdk::Control control {sdk};  ///< Connection outliving the importer.
-    bool cancelled = false;  ///< Simulated stream stop.
-    knightbus::importer_t importer {control, [this] {
-                                      return cancelled;
-                                    }};  ///< Activity under test.
-  };
-}  // namespace
-
-TEST_F(ImporterTest, SetupUsesStreamEndpointsAndEchoesNonce) {
-  const auto request = exchange();
-  const auto response = importer.begin(request, "2001:db8::1");
-  EXPECT_EQ(response.at("version"), 1);
-  EXPECT_EQ(response.at("nonce"), request.at("nonce"));
-  EXPECT_EQ(response.at("importer"), sdk.identity);
-  EXPECT_EQ(sdk.target, "2001:db8::1");
-  EXPECT_EQ(sdk.peer, request.at("exporter"));
-  EXPECT_THROW(importer.begin(request, address), std::invalid_argument);
-  EXPECT_EQ(sdk.calls, operations {"begin_import"});
-}
-
-TEST_F(ImporterTest, RequiresSetupBeforeRunning) {
-  EXPECT_THROW(importer.run(), std::logic_error);
-  importer.begin(exchange(), address);
-  importer.run();
-  EXPECT_EQ(sdk.calls, (operations {"begin_import", "run"}));
-}
-
-TEST_F(ImporterTest, RejectsMalformedSetupBeforeSdkCalls) {
-  auto request = exchange();
-  request["version"] = 2;
-  EXPECT_THROW(importer.begin(request, address), std::invalid_argument);
-  EXPECT_THROW(importer.begin(exchange(), "0.0.0.0"), std::invalid_argument);
-  EXPECT_THROW(importer.begin(exchange(), "224.0.0.1"), std::invalid_argument);
-  EXPECT_TRUE(sdk.calls.empty());
-}
-
-TEST_F(ImporterTest, CancellationInterruptsRun) {
-  importer.begin(exchange(), address);
-  cancelled = true;
-  EXPECT_THROW(importer.run(), std::runtime_error);
-  EXPECT_TRUE(sdk.saw_cancellation);
-  EXPECT_EQ(sdk.calls, (operations {"begin_import", "run"}));
-}
-
-namespace {
-  /**
    * @brief Exercise the real manager and worker with a test-owned SDK.
    */
   struct UsbWorkerTest: BaseTest {
@@ -282,10 +231,15 @@ namespace {
     };  ///< Tests can replace the policy before submitting work.
 
     knightbus::manager_t manager {
-      [this] {
+      [this](const json &peer, const std::string &address, const auto &ready, const auto &cancelled) {
         ++opens;
-        sdk.wait_for_stop = true;
-        return available ? std::make_unique<FakeSdk::Control>(sdk) : nullptr;
+        if (!available) {
+          throw std::runtime_error("SDK unavailable");
+        }
+        FakeSdk::Control control(sdk);
+        if (ready(control.begin(peer, address, cancelled))) {
+          control.run(cancelled);
+        }
       },
       [this](const auto &owner) {
         return authorize(owner);
@@ -335,6 +289,51 @@ namespace {
     }
   };
 }  // namespace
+
+TEST_F(UsbWorkerTest, SetupUsesStreamEndpointsAndEchoesNonce) {
+  const auto request = exchange();
+  const std::string ipv6 = "2001:db8::1";
+  manager.stream_started(1, certificate, ipv6);
+  std::promise<json> result;
+  auto response = result.get_future();
+  manager.setup(certificate, ipv6, request, [&](int status, json body) {
+    EXPECT_EQ(status, 200);
+    result.set_value(std::move(body));
+  });
+  ASSERT_EQ(response.wait_for(timeout), std::future_status::ready);
+  const auto body = response.get();
+  manager.shutdown();
+  EXPECT_EQ(body.at("version"), 1);
+  EXPECT_EQ(body.at("nonce"), request.at("nonce"));
+  EXPECT_EQ(body.at("importer"), sdk.identity);
+  EXPECT_EQ(sdk.target, ipv6);
+  EXPECT_EQ(sdk.peer, request.at("exporter"));
+}
+
+TEST_F(UsbWorkerTest, RejectsInvalidAddressesBeforeSdkCalls) {
+  for (const auto *peer : {"0.0.0.0", "224.0.0.1", "::", "ff02::1", "invalid"}) {
+    EXPECT_EQ(setup(peer), 400);
+  }
+  EXPECT_EQ(opens, 0);
+}
+
+TEST_F(UsbWorkerTest, RejectsSecondExchangeOnActiveStream) {
+  manager.stream_started(1, certificate, address);
+  ASSERT_EQ(setup(), 200);
+  EXPECT_EQ(setup(), 409);
+  manager.shutdown();
+  EXPECT_EQ(opens, 1);
+}
+
+TEST_F(UsbWorkerTest, FailedPublicationReleasesImporterWithoutAttachment) {
+  manager.stream_started(1, certificate, address);
+  sdk.after_begin = [&] {
+    manager.stream_stopped(1);
+  };
+  EXPECT_EQ(setup(), 503);
+  manager.shutdown();
+  EXPECT_EQ(sdk.calls, (operations {"begin_import", "stop"}));
+}
 
 TEST_F(UsbWorkerTest, RejectsUnownedAndAmbiguousStreamsBeforeOpeningSdk) {
   EXPECT_EQ(setup(), 409);
